@@ -222,3 +222,7 @@ pwsh -NoProfile -File scripts\smoke-test.ps1
 
 * 原作者：`sybxxx` (TQY Local Tools)，遵循 [MIT License](LICENSE)。
 * 本維護 Fork：由 `SanHsien` 維護，詳細差異與取捨見 [`FORK.md`](FORK.md)。
+
+---
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/SanHsien)
