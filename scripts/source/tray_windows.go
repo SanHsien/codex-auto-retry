@@ -44,6 +44,7 @@ const (
 
 	mfString       = 0x0000
 	mfGrayed       = 0x0001
+	mfChecked      = 0x0008
 	mfSeparator    = 0x0800
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
@@ -54,6 +55,8 @@ const (
 	menuOpenStartupManager = 1004
 	menuOpenDataDir        = 1005
 	menuOpenLogFile        = 1006
+	menuAccountSwitchBase  = 2000
+	menuAccountSwitchMax   = 20
 	trayTimerID            = 1
 )
 
@@ -148,6 +151,7 @@ type trayApp struct {
 	settingsOpen        bool
 	taskbarCreated      uint32
 	restoreIconFunc     func()
+	trayAccountChoices  []accountWorkspaceChoice
 }
 
 func runTray(ctx context.Context, cancel context.CancelFunc, dataDir string, logger *safeLogger) error {
@@ -485,6 +489,31 @@ func (a *trayApp) showMenu() {
 	appendTrayMenu(menu, mfString, menuOpenStartupManager, L("開啟啟動管理員…", "Open startup manager…"))
 	appendTrayMenu(menu, mfString, menuOpenDataDir, L("開啟設定與日誌資料夾", "Open config & log folder"))
 	appendTrayMenu(menu, mfString, menuOpenLogFile, L("檢視執行日誌 (daemon.log)", "View daemon log (daemon.log)"))
+	a.trayAccountChoices = nil
+	if snapshot.SharedAppServerEnabled && snapshot.SharedAppServerPort > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		sessions, err := a.service.listAccountSessions(ctx, true)
+		cancel()
+		if err == nil && sessions.Available {
+			choices := flattenAccountWorkspaceChoices(sessions)
+			if len(choices) > menuAccountSwitchMax {
+				choices = choices[:menuAccountSwitchMax]
+			}
+			if len(choices) > 0 {
+				a.trayAccountChoices = choices
+				multipleSessions := len(sessions.Sessions) > 1
+				appendTrayMenu(menu, mfSeparator, 0, "")
+				appendTrayMenu(menu, mfGrayed, 0, L("Codex 帳號 / 工作區", "Codex account / workspace"))
+				for i, choice := range choices {
+					flags := uint32(mfString)
+					if choice.Active {
+						flags |= mfChecked
+					}
+					appendTrayMenu(menu, flags, uint16(menuAccountSwitchBase+i), formatWorkspaceLabel(choice, language, multipleSessions))
+				}
+			}
+		}
+	}
 	appendTrayMenu(menu, mfSeparator, 0, "")
 	pauseText := L("暫停自動重試", "Pause automatic retry")
 	if snapshot.Paused {
@@ -530,7 +559,44 @@ func (a *trayApp) handleCommand(command uint16) {
 	case menuExit:
 		a.cancel()
 		procPostMessage.Call(a.hwnd, wmClose, 0, 0)
+	default:
+		if command >= menuAccountSwitchBase {
+			idx := int(command - menuAccountSwitchBase)
+			if idx >= 0 && idx < len(a.trayAccountChoices) {
+				a.switchAccountChoice(a.trayAccountChoices[idx])
+			}
+		}
 	}
+}
+
+func (a *trayApp) switchAccountChoice(choice accountWorkspaceChoice) {
+	language := uiLanguage(a.dataDir)
+	L := func(zh, en string) string { return text(language, zh, en) }
+	label := formatWorkspaceLabel(choice, language, false)
+	if choice.Active {
+		a.notify(L("Codex 帳號 / 工作區", "Codex account / workspace"), fmt.Sprintf(L("目前已經使用：%s", "Already using: %s"), label))
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := a.service.switchAccountSession(ctx, choice.SessionID, choice.AccountID)
+		if err != nil {
+			a.logger.Printf("account switch failed category=account_switch")
+			a.notify(L("切換帳號失敗", "Account switch failed"), L("無法切換 Codex 工作區，請確認共用後端正在執行。", "Could not switch Codex workspace. Make sure the shared backend is running."))
+			return
+		}
+		if res.LoginRequired {
+			if isSafeExternalAuthURL(res.AuthURL) {
+				cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", res.AuthURL)
+				cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+				_ = cmd.Start()
+			}
+			a.notify(L("需要瀏覽器登入", "Browser sign-in required"), fmt.Sprintf(L("請在瀏覽器完成「%s」的登入驗證。", "Complete sign-in for \"%s\" in your browser."), label))
+			return
+		}
+		a.notify(L("已切換 Codex 工作區", "Switched Codex workspace"), fmt.Sprintf(L("已切換至：%s", "Switched to: %s"), label))
+	}()
 }
 
 func (a *trayApp) openDataDir() {

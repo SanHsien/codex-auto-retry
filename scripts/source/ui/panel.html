@@ -99,6 +99,15 @@
             </label>
           </div>
 
+          <div class="setting-row account-switch-row" id="account-switch-row" hidden>
+            <div class="setting-copy">
+              <label data-en="Codex account / workspace">Codex 帳號 / 工作區</label>
+              <span id="account-switch-description" data-en="Switch personal and business workspaces on the shared backend">共用後端模式下可切換個人與商務工作區</span>
+              <div class="account-workspace-list" id="account-workspace-list" aria-live="polite"></div>
+            </div>
+            <button class="language-button" id="account-refresh-button" type="button" data-en="Refresh">重新整理</button>
+          </div>
+
           <div class="prompt-setting">
             <div class="prompt-label-row">
               <label for="retry-prompt" data-en="Fallback retry prompt">後備重試文字</label>

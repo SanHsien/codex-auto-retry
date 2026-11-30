@@ -636,3 +636,48 @@ func stoppedRetryIsVisible(thread ThreadState, now time.Time) bool {
 	}
 	return now.Sub(stopped.StoppedAt) <= window
 }
+
+func (m *managementService) listAccountSessions(ctx context.Context, refresh bool) (AccountSessionListResult, error) {
+	config, err := loadOrCreateConfig(m.configPath)
+	if err != nil {
+		return AccountSessionListResult{Available: false, Reason: "config_unavailable", Sessions: []AccountSession{}}, err
+	}
+	if !config.SharedAppServerEnabled {
+		return AccountSessionListResult{Available: false, Reason: "shared_app_server_disabled", Sessions: []AccountSession{}}, nil
+	}
+	endpoint, err := sharedAppServerEndpoint(config.SharedAppServerPort)
+	if err != nil {
+		return AccountSessionListResult{Available: false, Reason: "invalid_shared_port", Sessions: []AccountSession{}}, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return listAccountSessionsRPC(callCtx, endpoint, refresh)
+}
+
+func (m *managementService) switchAccountSession(ctx context.Context, sessionID, accountID string) (AccountSessionSwitchResult, error) {
+	lang := uiLanguage(m.dataDir)
+	L := func(zh, en string) string { return text(lang, zh, en) }
+	config, err := loadOrCreateConfig(m.configPath)
+	if err != nil {
+		return AccountSessionSwitchResult{}, err
+	}
+	if !config.SharedAppServerEnabled {
+		return AccountSessionSwitchResult{}, errors.New(L("共用後端未啟用，無法從外掛切換工作區", "Shared backend is disabled; cannot switch workspace from the plugin"))
+	}
+	endpoint, err := sharedAppServerEndpoint(config.SharedAppServerPort)
+	if err != nil {
+		return AccountSessionSwitchResult{}, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	result, err := switchAccountSessionRPC(callCtx, endpoint, sessionID, accountID)
+	if err != nil {
+		return AccountSessionSwitchResult{}, err
+	}
+	if result.LoginRequired {
+		result.Notice = L("此工作區需要在瀏覽器完成登入驗證", "This workspace requires browser sign-in to complete switching")
+	} else if result.Switched {
+		result.Notice = L("已切換 Codex 帳號 / 工作區", "Switched Codex account / workspace")
+	}
+	return result, nil
+}
