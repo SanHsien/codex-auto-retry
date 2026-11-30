@@ -49,6 +49,14 @@ var startupSharedServerProcessIsRunning = processIsRunning
 var startupSharedServerOwnershipProbe = func(ctx context.Context, manager *sharedServerManager, state sharedServerState) bool {
 	return manager.ownsProcess(ctx, state)
 }
+
+// StopOwned uses these variables so its final checks can be tested without
+// terminating a real process.
+var stopOwnedOwnershipProbe = func(ctx context.Context, manager *sharedServerManager, state sharedServerState) bool {
+	return manager.ownsProcess(ctx, state)
+}
+var stopOwnedTerminate = terminateProcessTree
+
 var startupSharedServerEndpointProbe = func(ctx context.Context, endpoint string) error {
 	manager := &sharedServerManager{endpoint: endpoint}
 	return manager.probe(ctx)
@@ -440,10 +448,16 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 		if state.StartedAt.IsZero() {
 			return errSharedServerOwnershipUnknown
 		}
-		if !m.ownsProcess(ctx, state) {
+		if !stopOwnedOwnershipProbe(ctx, m, state) {
 			return errSharedServerOwnershipUnknown
 		}
-		if err := terminateProcessTree(ctx, state.PID); err != nil {
+		if !executableMatchesNow(state) {
+			// Drop the stale entry so later checks do not reach this point again
+			// and reread the whole file each time.
+			resetExecutableHashCache()
+			return errSharedServerOwnershipUnknown
+		}
+		if err := stopOwnedTerminate(ctx, state.PID); err != nil {
 			return err
 		}
 	}

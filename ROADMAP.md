@@ -10,6 +10,8 @@
 
 | 項目 | 為什麼 | 驗收方式 | 建議執行者 | 證據 |
 | --- | --- | --- | --- | --- |
+| 安裝 R-24（`codex.exe` 雜湊快取）並量測正式服務的讀取量 | 修正尚未安裝，維護者電腦仍有大量讀取 | 先確認沒有 Codex 工作在執行，再和維護者約定換版時間。安裝後，`codex-auto-retry run` 至少 5 分鐘沒有反覆讀取整個 `codex.exe`；共用模式開啟與關閉時都要量，並比較 `port_conflict` 與 `memory_probe` 的次數 | 艦隊長／維護者 | REVIEW.md R-24 |
+| 審查帳號與工作區切換（`79bb539`）並補文件 | 功能會處理登入帳號，但沒有變更紀錄與獨立審查，不能直接隨下一版發布 | 安全審查列出的發版前必修項目已處理並有測試；CHANGELOG 與雙語 README 說明功能 | 艦隊長 | commit `79bb539` |
 | 在真實 Codex Desktop／MCP host 驗證實際接續與 goal-limit 停止 | 其餘面板與 MCP 操作已在 2026-11-14、11-21、11-22 三次真實 host 驗收完成，細節見 `docs/DECISIONS.md`。還沒驗兩件事。第一，Desktop 自己開的任務的實際接續：2026-11-23 共用後端模式下已驗到 CLI 任務被接續（`retry action accepted … action=conversation_continue`），桌面版自己的對話還沒有。第二，goal-limit 停止不可誤放棄：需要進行中的目標，加上供應商回空回應。另外 11-22 的「等待中任務可見」與「立即重試」是直接呼叫已安裝的 MCP 程式驗的，沒有在面板上用滑鼠點 | host 有可用的恢復通道之後（`26.1117` 以上是 `controller_state=ready`，舊版是 `official_ipc_ready`）：在桌面版開一筆可拋棄任務並取得真實失敗，紀錄出現派送成功（舊版是 `official_ipc_turn_started`），任務接著跑；goal-limit 停止的項目在面板沒有「放棄」按鈕（`can_dismiss=false`）；面板上對等待中的任務按一次「立即重試」，紀錄出現 `retry expedited` | Claude 主 session（agent-desktop 在 host 內操作；實體點擊前 `focus-window` 須成功，維護者在用電腦時不做；重開 Desktop 前先確認沒有進行中的對話） | [docs/DECISIONS.md](docs/DECISIONS.md)「2026-11-22」「2026-11-21」；[CHANGELOG.md:14](CHANGELOG.md)；commit `16a28f0` |
 
 ## 中期：等條件成立再做

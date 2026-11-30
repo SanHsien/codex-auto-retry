@@ -75,7 +75,7 @@ func (m *sharedServerManager) sharedServerStateOwnedForCleanup(state sharedServe
 	return state.Owner == sharedServerOwner && strings.TrimSpace(state.Version) != "" &&
 		validSharedServerEndpoint(state.Endpoint, endpointPort(state.Endpoint)) &&
 		filepath.IsAbs(state.CodexHome) && state.Executable != "" &&
-		state.ExecutableHash != "" && state.ExecutableHash == executableHash(state.Executable)
+		state.ExecutableHash != "" && state.ExecutableHash == cachedExecutableHash(state.Executable)
 }
 
 func (m *sharedServerManager) adoptSharedServerState(state *sharedServerState) error {
@@ -625,12 +625,18 @@ func (m *sharedServerManager) sharedServerNeedsMigration(state sharedServerState
 	return state.LaunchMode != sharedServerLaunchMode || state.MCPConfigHash != desiredMCPConfigHash
 }
 
+// executableHash always reads the whole file. Periodic checks use
+// cachedExecutableHash, because codex.exe is about 400 MB.
 func executableHash(path string) string {
 	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer file.Close()
+	return hashExecutableFile(file)
+}
+
+func hashFileContents(file *os.File) string {
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return ""
