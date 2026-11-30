@@ -189,6 +189,14 @@ Built with vanilla TypeScript and embedded into the Go MCP binary via Go `embed`
 - Global pause/resume toggle;
 - One-click Traditional Chinese/English toggle in the header.
 
+### Account and workspace switching
+
+Enable shared backend mode, then select a target from the tray's account/workspace submenu or the panel's account section. The panel uses masked identities and numbered labels. Every MCP switch, including panel clicks, requires a bilingual native Windows confirmation showing the full target account and workspace. No is the default; confirmation expires after 30 seconds. A direct tray click needs no second dialog.
+
+Switching is refused when shared mode is off, ownership cannot be verified, the target pair is absent from the current list, another switch is running, automatic retries are active/awaiting/pending, or retry state cannot be read. Closing, cancelling or timing out the dialog, dialog errors and a noninteractive desktop also refuse the switch. Required browser sign-in opens locally at an allowed host. Success appears only when the response proves the requested account and workspace are active; otherwise check in Codex.
+
+Switching may close loaded Codex threads. Save work first. A small race remains between the retry check and daemon dispatch; see [security boundaries and sources](docs/ACCOUNT_SWITCH_SECURITY.md).
+
 ### Interface Language (Traditional Chinese / English)
 
 The settings window, startup manager, embedded panel, installer GUI, and tray share one language preference (`%LOCALAPPDATA%\CodexAutoRetry\ui-language.json`, Traditional Chinese by default); switching it in one place applies to the others the next time they render. The installer, console progress, and error messages always show Chinese and English side by side, so they are readable before any preference exists.

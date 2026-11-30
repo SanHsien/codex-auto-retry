@@ -85,23 +85,25 @@ type ManagementSnapshot struct {
 }
 
 type managementService struct {
-	dataDir     string
-	configPath  string
-	controlPath string
-	commandDir  string
-	statePath   string
-	statusPath  string
-	mu          sync.Mutex
+	dataDir      string
+	configPath   string
+	controlPath  string
+	commandDir   string
+	statePath    string
+	statusPath   string
+	mu           sync.Mutex
+	accountHooks accountSwitchHooks
 }
 
 func newManagementService(dataDir string) *managementService {
 	return &managementService{
-		dataDir:     dataDir,
-		configPath:  filepath.Join(dataDir, "config.json"),
-		controlPath: filepath.Join(dataDir, "control.json"),
-		commandDir:  filepath.Join(dataDir, "commands"),
-		statePath:   filepath.Join(dataDir, "state.json"),
-		statusPath:  filepath.Join(dataDir, "status.json"),
+		dataDir:      dataDir,
+		configPath:   filepath.Join(dataDir, "config.json"),
+		controlPath:  filepath.Join(dataDir, "control.json"),
+		commandDir:   filepath.Join(dataDir, "commands"),
+		statePath:    filepath.Join(dataDir, "state.json"),
+		statusPath:   filepath.Join(dataDir, "status.json"),
+		accountHooks: defaultAccountSwitchHooks(dataDir),
 	}
 }
 
@@ -651,33 +653,12 @@ func (m *managementService) listAccountSessions(ctx context.Context, refresh boo
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if err := m.accountHooks.owned(callCtx, config, false); err != nil {
+		return AccountSessionListResult{Reason: "ownership_unverified", Sessions: []AccountSession{}}, accountSwitchError("無法驗證共用後端身分", "Cannot verify shared backend ownership")
+	}
 	return listAccountSessionsRPC(callCtx, endpoint, refresh)
 }
 
 func (m *managementService) switchAccountSession(ctx context.Context, sessionID, accountID string) (AccountSessionSwitchResult, error) {
-	lang := uiLanguage(m.dataDir)
-	L := func(zh, en string) string { return text(lang, zh, en) }
-	config, err := loadOrCreateConfig(m.configPath)
-	if err != nil {
-		return AccountSessionSwitchResult{}, err
-	}
-	if !config.SharedAppServerEnabled {
-		return AccountSessionSwitchResult{}, errors.New(L("共用後端未啟用，無法從外掛切換工作區", "Shared backend is disabled; cannot switch workspace from the plugin"))
-	}
-	endpoint, err := sharedAppServerEndpoint(config.SharedAppServerPort)
-	if err != nil {
-		return AccountSessionSwitchResult{}, err
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	result, err := switchAccountSessionRPC(callCtx, endpoint, sessionID, accountID)
-	if err != nil {
-		return AccountSessionSwitchResult{}, err
-	}
-	if result.LoginRequired {
-		result.Notice = L("此工作區需要在瀏覽器完成登入驗證", "This workspace requires browser sign-in to complete switching")
-	} else if result.Switched {
-		result.Notice = L("已切換 Codex 帳號 / 工作區", "Switched Codex account / workspace")
-	}
-	return result, nil
+	return m.runAccountSwitch(ctx, sessionID, accountID, true)
 }

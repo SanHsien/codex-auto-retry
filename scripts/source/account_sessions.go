@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 type AccountWorkspace struct {
@@ -164,6 +165,9 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 		}
 	}
 	if strings.TrimSpace(parsed.AuthURL) != "" {
+		if !isSafeExternalAuthURL(parsed.AuthURL) {
+			return AccountSessionSwitchResult{}, errors.New("登入網址不安全，請在 Codex 檢查 / Unsafe sign-in URL; check in Codex")
+		}
 		return AccountSessionSwitchResult{
 			Switched:      false,
 			LoginRequired: true,
@@ -175,15 +179,21 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 		ActiveSessionID: parsed.ActiveSessionID,
 		Sessions:        parsed.Sessions,
 	})
-	selectedID := accountID
+	selectedID := ""
+	confirmed := false
 	for _, s := range decoded.Sessions {
-		if s.Active && s.SelectedWorkspaceAccountID != "" {
+		if parsed.ActiveSessionID == sessionID && s.SessionID == sessionID && s.Active && s.SelectedWorkspaceAccountID == accountID {
 			selectedID = s.SelectedWorkspaceAccountID
+			for _, ws := range s.Workspaces {
+				if ws.AccountID == accountID && ws.Active {
+					confirmed = true
+				}
+			}
 			break
 		}
 	}
 	return AccountSessionSwitchResult{
-		Switched:                   true,
+		Switched:                   confirmed,
 		LoginRequired:              false,
 		ActiveSessionID:            decoded.ActiveSessionID,
 		SelectedWorkspaceAccountID: selectedID,
@@ -210,6 +220,9 @@ func flattenAccountWorkspaceChoices(result AccountSessionListResult) []accountWo
 }
 
 func formatWorkspaceLabel(choice accountWorkspaceChoice, lang string, multipleSessions bool) string {
+	choice.Name = safeAccountLabel(choice.Name)
+	choice.Email = safeAccountLabel(choice.Email)
+	choice.AccountID = safeAccountLabel(choice.AccountID)
 	L := func(zh, en string) string { return text(lang, zh, en) }
 	kind := strings.ToLower(strings.TrimSpace(choice.Kind))
 	var label string
@@ -233,14 +246,51 @@ func formatWorkspaceLabel(choice accountWorkspaceChoice, lang string, multipleSe
 
 func isSafeExternalAuthURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+	if trimmed == "" || trimmed != raw || strings.ContainsAny(trimmed, " \t\r\n") {
 		return false
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(parsed.Scheme, "https") && parsed.Host != ""
+	// DEFAULT_ISSUER in official openai/codex codex-rs/login/src/server.rs.
+	// Exact ASCII host only: no suffix, IDN, userinfo, trailing dot or IP.
+	if parsed.Scheme != "https" || parsed.User != nil || parsed.Opaque != "" {
+		return false
+	}
+	return parsed.Host == "auth.openai.com" || parsed.Host == "auth.openai.com:443"
+}
+
+// Keep untrusted identity strings on one short line in native prompts and tray.
+func safeAccountLabel(value string) string {
+	runes := make([]rune, 0, 120)
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			continue
+		}
+		if len(runes) == 120 {
+			break
+		}
+		runes = append(runes, r)
+	}
+	return strings.TrimSpace(string(runes))
+}
+
+// Visibility is advisory; every MCP result is safe even for a noncompliant host.
+// Workspace names can contain emails too, so expose neutral ordinal labels.
+func maskAccountSessions(sessions []AccountSession) []AccountSession {
+	masked := make([]AccountSession, len(sessions))
+	for i, session := range sessions {
+		session.Email = "***@***"
+		session.DisplayName = fmt.Sprintf("帳號 / Account %d", i+1)
+		session.Workspaces = append([]AccountWorkspace(nil), session.Workspaces...)
+		for j := range session.Workspaces {
+			session.Workspaces[j].Name = fmt.Sprintf("工作區 / Workspace %d", j+1)
+			session.Workspaces[j].Kind = "workspace"
+		}
+		masked[i] = session
+	}
+	return masked
 }
 
 func derefString(value *string) string {

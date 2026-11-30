@@ -72,7 +72,9 @@ func processGoneError(err error) bool {
 		errors.Is(err, windows.ERROR_NOT_FOUND)
 }
 
-func codexDesktopRunning() bool {
+var codexDesktopRunning = queryCodexDesktopRunning
+
+func queryCodexDesktopRunning() bool {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return true

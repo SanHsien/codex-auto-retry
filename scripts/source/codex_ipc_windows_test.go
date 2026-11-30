@@ -53,6 +53,7 @@ func TestCodexIPCRequestIDsAreDistinct(t *testing.T) {
 }
 
 func TestOfficialIPCProbeAgainstLiveRouterWhenAvailable(t *testing.T) {
+	t.Skip("Live Codex IPC is excluded from the isolated unit suite; use an explicitly authorized live smoke")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ready, err := (&windowsOfficialDesktopIPC{}).Available(ctx)

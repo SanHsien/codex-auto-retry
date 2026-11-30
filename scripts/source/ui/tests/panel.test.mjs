@@ -6,6 +6,9 @@ import ts from "typescript";
 
 // Only the DOM operations used by the panel are needed; no browser or server runs.
 class Element extends EventTarget {
+  set innerHTML(_value) { throw new Error("HTML rendering is forbidden"); }
+  set outerHTML(_value) { throw new Error("HTML rendering is forbidden"); }
+  insertAdjacentHTML() { throw new Error("HTML rendering is forbidden"); }
   constructor(tagName = "div") {
     super();
     this.tagName = tagName;
@@ -38,11 +41,12 @@ function panel() {
   const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const strategies = ["fixed", "exponential", "linear"].map((value) => Object.assign(new Element("input"), { value }));
   let app;
+  let toolResponse;
   const intervals = [];
   class App {
     constructor() { app = this; }
     connect() { return new Promise(() => {}); }
-    async callServerTool() { return { structuredContent: next }; }
+    async callServerTool() { return toolResponse ?? { structuredContent: next }; }
   }
   const context = vm.createContext({
     exports: {},
@@ -77,6 +81,9 @@ function panel() {
   next.retries = next.retries.slice(0, 2);
   app.ontoolresult({ structuredContent: next });
   return {
+    elements,
+    response(value) { toolResponse = value; },
+    run(code) { return vm.runInContext(code, context); },
     details: () => elements.get("queue-list").querySelectorAll("details"),
     async refresh(retries = next.retries) {
       next = { ...next, retries, last_scan_at: new Date().toISOString() };
@@ -87,6 +94,27 @@ function panel() {
     retries: next.retries,
   };
 }
+
+test("account switches require explicit success evidence", async () => {
+  for (const response of [{}, { structuredContent: null }, { structuredContent: { switched: false } }]) {
+    const ui = panel();
+    ui.response(response);
+    await ui.run('switchAccountWorkspace("session", "workspace", "test")');
+    assert.match(ui.elements.get("notice").textContent, /未確認|unconfirmed/);
+  }
+});
+
+test("account names and notices are literal text, including hostile HTML", async () => {
+  const ui = panel();
+  const hostile = '<img src=x onerror="alert(1)">';
+  ui.run(`accountSessions = {available:true,sessions:[{session_id:"s",email:${JSON.stringify(hostile)},workspaces:[{account_id:"a",name:${JSON.stringify(hostile)},kind:"workspace",active:false}]}]}; renderAccountSessions()`);
+  assert.ok(ui.elements.get("account-workspace-list").children[0].textContent.includes(hostile));
+  ui.response({ structuredContent: { switched: false, notice: hostile } });
+  await ui.run('switchAccountWorkspace("s", "a", "test")');
+  assert.equal(ui.elements.get("notice").textContent, hostile);
+  const source = readFileSync(new URL("../src/panel.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+});
 
 test("status refresh preserves only the expanded task using its full thread ID", async () => {
   const ui = panel();

@@ -124,8 +124,6 @@ type AccountSessionListResult = {
 type AccountSessionSwitchResult = {
   switched: boolean;
   login_required: boolean;
-  login_id?: string;
-  auth_url?: string;
   notice?: string;
   sessions?: AccountSession[];
 };
@@ -309,7 +307,7 @@ function formatWorkspaceButtonLabel(session: AccountSession, ws: AccountWorkspac
     : ws.name
       ? L("商務工作區：", "Workspace: ") + ws.name
       : L("工作區 ", "Workspace ") + ws.account_id.slice(0, 8);
-  if (multipleSessions && session.email) label += ` (${session.email})`;
+  if (multipleSessions) label += ` (${session.display_name || session.email || session.session_id.slice(0, 8)})`;
   return label;
 }
 
@@ -383,11 +381,13 @@ async function switchAccountWorkspace(sessionId: string, accountId: string, labe
     const payload = result.structuredContent as Partial<AccountSessionSwitchResult> | undefined;
     if (payload?.login_required) {
       showNotice(payload.notice ?? L(`請在瀏覽器完成「${label}」的登入驗證`, `Complete browser sign-in for "${label}"`), false);
-    } else {
+    } else if (payload?.switched === true) {
       if (Array.isArray(payload?.sessions)) {
         accountSessions = { available: true, sessions: payload.sessions };
       }
       showNotice(payload?.notice ?? L(`已切換至：${label}`, `Switched to: ${label}`), false);
+    } else {
+      showNotice(payload?.notice ?? L("切換結果未確認，請在 Codex 檢查", "Switch outcome unconfirmed; check in Codex"), true);
     }
     await loadAccountSessions(false);
   } catch (error) {

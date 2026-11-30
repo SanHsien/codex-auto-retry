@@ -6,16 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows/registry"
 )
 
-// testEnvironmentRoot holds one scratch key per test process. Tests read and
-// write user environment values there instead of the live HKCU\Environment.
+// Namespaced marker only; registry reads/writes are replaced by a memory map.
 const testEnvironmentRoot = `Software\codex-auto-retry-tests`
 
 // liveTestEnvironmentPrefix covers every name Go tests and PowerShell smoke
@@ -25,6 +26,19 @@ const liveTestEnvironmentPrefix = "CODEX_AUTO_RETRY_"
 // Even an interrupted test suite must never change the live Desktop route or
 // leave values behind in the live user environment.
 func TestMain(m *testing.M) {
+	// All defaults (including session discovery) resolve inside the test tree.
+	// These are process-local variables, never user/system environment settings.
+	home, homeErr := os.MkdirTemp(os.TempDir(), "car-unit-home-")
+	if homeErr != nil {
+		fmt.Fprintln(os.Stderr, homeErr)
+		os.Exit(1)
+	}
+	for key, value := range map[string]string{"USERPROFILE": home, "CODEX_HOME": filepath.Join(home, ".codex"), "LOCALAPPDATA": filepath.Join(home, "local"), "APPDATA": filepath.Join(home, "roaming"), "CODEX_AUTO_RETRY_LIVE_ROLLOUT": "", "CODEX_AUTO_RETRY_WINDOW_SMOKE": ""} {
+		if err := os.Setenv(key, value); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	id := fmt.Sprintf("%d_%d", os.Getpid(), time.Now().UnixNano())
 	sharedAppServerEnvironmentName = "CODEX_AUTO_RETRY_TEST_" + id
 	before, err := liveTestEnvironmentNames()
@@ -34,15 +48,35 @@ func TestMain(m *testing.M) {
 	}
 	userEnvironmentSubKey = testEnvironmentRoot + `\` + id
 	broadcastEnvironmentChange = func() {}
+	// Entirely in-process: even scratch registry writes are unnecessary.
+	var mu sync.Mutex
+	values := map[string]string{}
+	readUserEnvironment = func(name string) (string, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		v, ok := values[name]
+		return v, ok, nil
+	}
+	writeUserEnvironment = func(name, value string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		values[name] = value
+		return nil
+	}
+	restoreUserEnvironment = func(name, value string, present bool) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if present {
+			values[name] = value
+		} else {
+			delete(values, name)
+		}
+		return nil
+	}
+	desktopRunningProbe = func() bool { return false }
+	codexDesktopRunning = func() bool { return false }
 
 	code := m.Run()
-
-	if err := registry.DeleteKey(registry.CURRENT_USER, userEnvironmentSubKey); err != nil && !errors.Is(err, registry.ErrNotExist) {
-		fmt.Fprintln(os.Stderr, "test environment cleanup failed:", err)
-		code = 1
-	}
-	// Fails while another test process still owns a scratch key; that is fine.
-	_ = registry.DeleteKey(registry.CURRENT_USER, testEnvironmentRoot)
 
 	after, err := liveTestEnvironmentNames()
 	if err != nil {
@@ -58,6 +92,10 @@ func TestMain(m *testing.M) {
 	if len(leaked) > 0 {
 		sort.Strings(leaked)
 		fmt.Fprintln(os.Stderr, "tests leaked values into the live HKCU\\Environment:", strings.Join(leaked, ", "))
+		code = 1
+	}
+	if err := os.RemoveAll(home); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		code = 1
 	}
 	os.Exit(code)

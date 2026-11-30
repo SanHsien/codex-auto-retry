@@ -590,7 +590,11 @@ func restoreOwnedSharedEnvironment(dataDir string, legacyEndpoints ...string) (s
 	return sharedEnvironmentResult{Restored: !changedByUser, ChangedByUser: changedByUser}, nil
 }
 
-func readUserEnvironment(name string) (string, bool, error) {
+var readUserEnvironment = readRegistryUserEnvironment
+var writeUserEnvironment = writeRegistryUserEnvironment
+var restoreUserEnvironment = restoreRegistryUserEnvironment
+
+func readRegistryUserEnvironment(name string) (string, bool, error) {
 	key, err := registry.OpenKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		return "", false, nil
@@ -609,7 +613,7 @@ func readUserEnvironment(name string) (string, bool, error) {
 	return value, true, nil
 }
 
-func writeUserEnvironment(name, value string) error {
+func writeRegistryUserEnvironment(name, value string) error {
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -618,7 +622,7 @@ func writeUserEnvironment(name, value string) error {
 	return key.SetStringValue(name, value)
 }
 
-func restoreUserEnvironment(name, value string, present bool) error {
+func restoreRegistryUserEnvironment(name, value string, present bool) error {
 	key, err := registry.OpenKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.SET_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		if !present {

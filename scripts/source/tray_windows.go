@@ -573,26 +573,21 @@ func (a *trayApp) switchAccountChoice(choice accountWorkspaceChoice) {
 	language := uiLanguage(a.dataDir)
 	L := func(zh, en string) string { return text(language, zh, en) }
 	label := formatWorkspaceLabel(choice, language, false)
-	if choice.Active {
-		a.notify(L("Codex 帳號 / 工作區", "Codex account / workspace"), fmt.Sprintf(L("目前已經使用：%s", "Already using: %s"), label))
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		res, err := a.service.switchAccountSession(ctx, choice.SessionID, choice.AccountID)
+		res, err := a.service.switchAccountSessionFromTray(ctx, choice.SessionID, choice.AccountID)
 		if err != nil {
 			a.logger.Printf("account switch failed category=account_switch")
-			a.notify(L("切換帳號失敗", "Account switch failed"), L("無法切換 Codex 工作區，請確認共用後端正在執行。", "Could not switch Codex workspace. Make sure the shared backend is running."))
+			a.notify(L("切換帳號失敗", "Account switch failed"), err.Error())
 			return
 		}
 		if res.LoginRequired {
-			if isSafeExternalAuthURL(res.AuthURL) {
-				cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", res.AuthURL)
-				cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-				_ = cmd.Start()
-			}
 			a.notify(L("需要瀏覽器登入", "Browser sign-in required"), fmt.Sprintf(L("請在瀏覽器完成「%s」的登入驗證。", "Complete sign-in for \"%s\" in your browser."), label))
+			return
+		}
+		if !res.Switched {
+			a.notify(L("切換結果未確認", "Switch unconfirmed"), res.Notice)
 			return
 		}
 		a.notify(L("已切換 Codex 工作區", "Switched Codex workspace"), fmt.Sprintf(L("已切換至：%s", "Switched to: %s"), label))
