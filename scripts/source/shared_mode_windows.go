@@ -50,12 +50,20 @@ var startupSharedServerOwnershipProbe = func(ctx context.Context, manager *share
 	return manager.ownsProcess(ctx, state)
 }
 
-// StopOwned uses these variables so its final checks can be tested without
-// terminating a real process.
+// Cleanup uses these variables so its checks can be tested without starting
+// PowerShell or terminating a real process.
 var stopOwnedOwnershipProbe = func(ctx context.Context, manager *sharedServerManager, state sharedServerState) bool {
 	return manager.ownsProcess(ctx, state)
 }
 var stopOwnedTerminate = terminateProcessTree
+
+// sharedServerHasClients reports whether another process is connected to the
+// server. Tests replace it so they never depend on real connections.
+var sharedServerHasClients = liveSharedServerHasClients
+
+// Once taskkill starts, do not let an expiring cleanup deadline stop it partway
+// through the process tree.
+const stopOwnedTerminateTimeout = 5 * time.Second
 
 var startupSharedServerEndpointProbe = func(ctx context.Context, endpoint string) error {
 	manager := &sharedServerManager{endpoint: endpoint}
@@ -325,12 +333,49 @@ func cleanupSharedBackendWithoutConfig(ctx context.Context, dataDir string) erro
 	return manager.CleanupIfUnused(ctx)
 }
 
-func (m *sharedServerManager) shouldDeferStopForDesktop() bool {
-	if m == nil || !m.desktopIsRunning() {
+func (m *sharedServerManager) shouldDeferStop() bool {
+	if m == nil {
 		return false
 	}
 	state, err := m.readState()
-	return err == nil && m.sharedServerStateOwnedForCleanup(state) && processIsRunning(state.PID)
+	return err == nil && m.sharedServerStateOwnedForCleanup(state) && m.liveServerInUse(state)
+}
+
+// liveServerInUse keeps a running server while Desktop is open or another
+// program, such as a command-line client, is connected to it. If connections
+// cannot be read, assume the server is in use.
+func (m *sharedServerManager) liveServerInUse(state sharedServerState) bool {
+	if !processIsRunning(state.PID) {
+		return false
+	}
+	if m.desktopIsRunning() {
+		return true
+	}
+	connected, err := sharedServerHasClients(endpointPort(state.Endpoint), state.PID)
+	return err != nil || connected
+}
+
+func liveSharedServerHasClients(port, serverPID int) (bool, error) {
+	if err := procGetExtendedTCPTable.Find(); err != nil {
+		return false, err
+	}
+	connections, err := establishedIPv4Connections()
+	if err != nil {
+		return false, err
+	}
+	return connectionsIncludeClient(connections, port, serverPID, os.Getpid()), nil
+}
+
+// connectionsIncludeClient looks for the client's end of a connection. It
+// ignores the server and this program's own health checks.
+func connectionsIncludeClient(connections []transportConnection, port, serverPID, selfPID int) bool {
+	for _, c := range connections {
+		owner := int(c.OwningProcess)
+		if c.RemoteAddress == "127.0.0.1" && c.RemotePort == port && owner != serverPID && owner != selfPID {
+			return true
+		}
+	}
+	return false
 }
 
 // hasOwnedCleanupArtifacts is intentionally stricter than checking whether a
@@ -372,7 +417,7 @@ func (m *sharedServerManager) CleanupIfUnused(ctx context.Context) error {
 	if m == nil || !m.hasOwnedCleanupArtifacts() {
 		return nil
 	}
-	if m.shouldDeferStopForDesktop() {
+	if m.shouldDeferStop() {
 		return errSharedServerMigrationDeferred
 	}
 	_, environmentErr := restoreOwnedSharedEnvironment(m.dataDir, m.ownedLegacyEndpoints(ctx)...)
@@ -388,7 +433,7 @@ func (m *sharedServerManager) ownedLegacyEndpoints(ctx context.Context) []string
 	if err != nil || !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if processIsRunning(state.PID) && !m.ownsProcess(ctx, state) {
+	if processIsRunning(state.PID) && !stopOwnedOwnershipProbe(ctx, m, state) {
 		return nil
 	}
 	return []string{state.Endpoint}
@@ -434,8 +479,8 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 	if !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if m.desktopIsRunning() && processIsRunning(state.PID) {
-		// Do not terminate a live server while Desktop may still be using it.
+	if m.liveServerInUse(state) {
+		// Do not terminate a live server that Desktop or another client may be using.
 		return errSharedServerMigrationDeferred
 	}
 	if processIsRunning(state.PID) {
@@ -457,7 +502,18 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 			resetExecutableHashCache()
 			return errSharedServerOwnershipUnknown
 		}
-		if err := stopOwnedTerminate(ctx, state.PID); err != nil {
+		// The checks above can take seconds, so make sure nothing started using
+		// the server in the meantime.
+		if m.liveServerInUse(state) {
+			return errSharedServerMigrationDeferred
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+		err := stopOwnedTerminate(terminateCtx, state.PID)
+		cancel()
+		if err != nil {
 			return err
 		}
 	}

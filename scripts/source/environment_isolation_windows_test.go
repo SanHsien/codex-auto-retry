@@ -34,6 +34,8 @@ func TestMain(m *testing.M) {
 	}
 	userEnvironmentSubKey = testEnvironmentRoot + `\` + id
 	broadcastEnvironmentChange = func() {}
+	// Tests use the real default port, so never read live connections.
+	sharedServerHasClients = func(int, int) (bool, error) { return false, nil }
 
 	code := m.Run()
 

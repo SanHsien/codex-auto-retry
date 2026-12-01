@@ -10,13 +10,14 @@
 
 | 項目 | 為什麼 | 驗收方式 | 建議執行者 | 證據 |
 | --- | --- | --- | --- | --- |
-| 安裝 R-24（`codex.exe` 雜湊快取）與 R-25（移除帳號切換），並量測正式服務的讀取量 | 修正尚未安裝，維護者電腦仍有大量讀取 | 先確認沒有 Codex 工作在執行，再和維護者約定換版時間。安裝後，`codex-auto-retry run` 至少 5 分鐘沒有反覆讀取整個 `codex.exe`；共用模式開啟與關閉時都要量，並比較 `port_conflict` 與 `memory_probe` 的次數 | 艦隊長／維護者 | REVIEW.md R-24、R-25 |
+| 安裝 R-24（`codex.exe` 雜湊快取）、R-25（移除帳號切換）與 R-26（清理逾時），並量測正式服務 | 修正尚未安裝，維護者電腦仍有大量讀取 | 先確認沒有 Codex 工作在執行，再和維護者約定換版時間。安裝後，`codex-auto-retry run` 至少 5 分鐘沒有反覆讀取整個 `codex.exe`；共用模式開啟與關閉時都要量，並比較 `port_conflict`、`memory_probe` 與清理 `ownership_unknown` 的次數；Codex 關閉後，確認不再反覆啟動 PowerShell | 艦隊長／維護者 | REVIEW.md R-24、R-25、R-26 |
 | 完成帳號與工作區切換的補強，再重新加入 | 因安全問題暫時移除，見 REVIEW.md R-25 | 接續分支 `codex/switch-hardening` 與工作樹 `.codex-wt/switch-hardening`（含未提交的第二輪修改），不要刪除。5 項必修都有先失敗、後通過的測試；另補 `GoalStop`、確認逾時、預設不切換和確認後連線埠變更的測試。獨立審查通過後，由維護者在場實測系統匣、面板和一次切換；CHANGELOG 與雙語 README 說明功能 | 艦隊長／Codex | REVIEW.md R-25 |
 | 在真實 Codex Desktop／MCP host 驗證實際接續與 goal-limit 停止 | 其餘面板與 MCP 操作已在 2026-11-14、11-21、11-22 三次真實 host 驗收完成，細節見 `docs/DECISIONS.md`。還沒驗兩件事。第一，Desktop 自己開的任務的實際接續：2026-11-23 共用後端模式下已驗到 CLI 任務被接續（`retry action accepted … action=conversation_continue`），桌面版自己的對話還沒有。第二，goal-limit 停止不可誤放棄：需要進行中的目標，加上供應商回空回應。另外 11-22 的「等待中任務可見」與「立即重試」是直接呼叫已安裝的 MCP 程式驗的，沒有在面板上用滑鼠點 | host 有可用的恢復通道之後（`26.1117` 以上是 `controller_state=ready`，舊版是 `official_ipc_ready`）：在桌面版開一筆可拋棄任務並取得真實失敗，紀錄出現派送成功（舊版是 `official_ipc_turn_started`），任務接著跑；goal-limit 停止的項目在面板沒有「放棄」按鈕（`can_dismiss=false`）；面板上對等待中的任務按一次「立即重試」，紀錄出現 `retry expedited` | Claude 主 session（agent-desktop 在 host 內操作；實體點擊前 `focus-window` 須成功，維護者在用電腦時不做；重開 Desktop 前先確認沒有進行中的對話） | [docs/DECISIONS.md](docs/DECISIONS.md)「2026-11-22」「2026-11-21」；[CHANGELOG.md:14](CHANGELOG.md)；commit `16a28f0` |
 
 ## 中期：等條件成立再做
 | 項目 | 觸發條件 | 驗收方式 | 建議執行者 | 證據 |
 | --- | --- | --- | --- | --- |
+| 處理 R-26 複審列出的三個少見情況 | 出現 `shared_app_server_migration_deferred` 但桌面版沒開、安全啟動器誤報 `desktop_already_running`，或清理一直被恢復要求中斷 | 先重現，再個別修正：`Ensure` 要重啟已確認無回應的後端時，舊連線會擋住重啟；讀不到路徑的 `Codex.exe` 會被視為桌面版；恢復要求檔案無法改名時，清理可能一直被取消，也不會等 60 秒。每項都有先失敗、後通過的測試，且不可放寬使用中後端的保護 | 艦隊長 | REVIEW.md R-26 |
 | `launch-codex.ps1` 的 worker 新鮮度門檻仍是固定 15 秒 | 啟用共用後端（`shared_app_server_enabled=true`）且掃描比輪詢慢的機器上，`launch-codex.ps1` 回報 `worker_not_fresh` 或略過共用後端恢復請求 | 先在隔離資料目錄重現（`status.json` 心跳 20～60 秒舊、`scan_interval_ms` 35000、worker 活著）；判斷門檻要不要跟著實測間隔放寬——安全啟動器的準備請求有效 20 秒，worker 最多用 18 秒，放寬門檻前要一起看請求期限；`launch-codex-smoke-test.ps1` 與 Windows gate 通過 | Codex | [scripts/launch-codex.ps1:95](scripts/launch-codex.ps1)、[scripts/launch-codex.ps1:158](scripts/launch-codex.ps1)；R-20 只修了面板、MCP 與啟動管理員 |
 | 發布包含接續與面板修正的新版本 | 安裝、真實 host 與必要 smoke 驗收通過，維護者授權發布 | 同步所有版本欄位；`scripts/build-release.ps1` 產出來源雜湊一致的套件，驗證安裝及回復；release、tag、檔案皆指向已驗 SHA | Codex | [docs/DECISIONS.md:80](docs/DECISIONS.md)、[docs/DECISIONS.md:84](docs/DECISIONS.md)、[README.md:149](README.md) |
 | 擴充額度時間格式 | 真實錯誤出現目前不支援的時間格式 | 去識別化錯誤先成為失敗案例，驗證日期、時區與重置後排程，Go 測試及 Windows gate 通過 | Codex | 深掃報告（2026-10-27）「24 小時制」；[scripts/source/quota_wait.go:35-36](scripts/source/quota_wait.go)（`usageLimitResetPattern` 只收 `h:mm am/pm`）；[docs/DECISIONS.md:3](docs/DECISIONS.md) |

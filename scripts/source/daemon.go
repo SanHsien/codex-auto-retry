@@ -13,6 +13,8 @@ import (
 
 var errStopRequested = errors.New("stop requested")
 
+const sharedRecoveryRequestFile = "shared-recovery-request.json"
+
 type daemon struct {
 	config      Config
 	dataDir     string
@@ -41,6 +43,7 @@ type daemon struct {
 	sharedAppServerMemoryBytes          uint64
 	sharedAppServerMemoryGuardTriggered bool
 	lastSharedAppServerMemoryCheck      time.Time
+	sharedCleanupRetryAt                time.Time
 	writeState                          func(string, any) error
 	writeStatusFile                     func(string, any) error
 	newTicker                           func(time.Duration) (<-chan time.Time, func())
@@ -173,6 +176,10 @@ func (d *daemon) tick(ctx context.Context, now time.Time) error {
 	d.refreshControlsLocked(now)
 	d.expireUnacknowledgedLocked(now)
 	sharedBackendEnabled := d.config.SharedAppServerEnabled
+	if sharedBackendEnabled {
+		// A new server should not have to wait because an old cleanup failed.
+		d.sharedCleanupRetryAt = time.Time{}
+	}
 	// Acknowledged turns normally finish through rollout events. If a previous
 	// process stopped after task_started, release the mutex while the optional
 	// app-server lifecycle probe verifies that the turn is still active. The
@@ -180,7 +187,7 @@ func (d *daemon) tick(ctx context.Context, now time.Time) error {
 	d.mu.Unlock()
 	d.checkSharedAppServerMemory(ctx, now)
 	if !sharedBackendEnabled {
-		d.reconcileSharedBackendCleanup(ctx)
+		d.reconcileSharedBackendCleanup(ctx, now)
 	}
 	d.reconcileAwaitingLifecycle(ctx, now)
 	d.mu.Lock()
@@ -264,23 +271,70 @@ func (d *daemon) checkSharedAppServerMemory(ctx context.Context, now time.Time) 
 	d.mu.Unlock()
 }
 
-func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context) {
+// A cleanup runs two ownership checks, each limited to 8 seconds. The old
+// 2-second limit could expire before the second check finished.
+const sharedCleanupTimeout = 20 * time.Second
+
+// Each attempt starts PowerShell, so do not repeat a failure on every scan.
+const sharedCleanupRetryDelay = 60 * time.Second
+
+const sharedCleanupPollInterval = 100 * time.Millisecond
+
+func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context, now time.Time) {
 	cleaner, ok := d.runner.(sharedBackendCleanupReconciler)
 	if !ok {
 		return
 	}
-	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	d.mu.Lock()
+	waiting := now.Before(d.sharedCleanupRetryAt)
+	d.mu.Unlock()
+	if waiting {
+		return
+	}
+	started := time.Now()
+	cleanupCtx, cancel := context.WithTimeout(ctx, sharedCleanupTimeout)
+	interrupted := d.cancelOnUrgentRequest(cleanupCtx, cancel)
 	err := cleaner.ReconcileSharedBackendCleanup(cleanupCtx)
 	cancel()
-	if err == nil || errors.Is(err, errSharedServerMigrationDeferred) {
+	if <-interrupted || err == nil || errors.Is(err, errSharedServerMigrationDeferred) {
 		return
 	}
 	d.mu.Lock()
+	d.sharedCleanupRetryAt = now.Add(time.Since(started) + sharedCleanupRetryDelay)
 	d.lastError = controllerFailureReason(DispatchResult{}, err)
 	d.mu.Unlock()
 	if d.logger != nil {
 		d.logger.Printf("shared app-server deferred cleanup failed category=%s", controllerFailureReason(DispatchResult{}, err))
 	}
+}
+
+// cancelOnUrgentRequest stops a slow cleanup when an upgrade or the safe
+// launcher is waiting. The installer waits only 12 seconds, and launcher
+// requests expire after about 20. Once the context ends, the result says
+// whether a request stopped the cleanup.
+func (d *daemon) cancelOnUrgentRequest(ctx context.Context, cancel context.CancelFunc) <-chan bool {
+	result := make(chan bool, 1)
+	paths := []string{d.stopPath, filepath.Join(d.dataDir, sharedRecoveryRequestFile)}
+	go func() {
+		ticker := time.NewTicker(sharedCleanupPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				result <- false
+				return
+			case <-ticker.C:
+				for _, path := range paths {
+					if _, err := os.Stat(path); err == nil {
+						result <- true
+						cancel()
+						return
+					}
+				}
+			}
+		}
+	}()
+	return result
 }
 
 func (d *daemon) persistStateLocked() error {

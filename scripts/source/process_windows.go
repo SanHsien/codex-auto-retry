@@ -80,13 +80,28 @@ func codexDesktopRunning() bool {
 	defer windows.CloseHandle(snapshot)
 	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), "ChatGPT.exe") {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if !strings.EqualFold(name, "ChatGPT.exe") && !strings.EqualFold(name, "Codex.exe") {
 			continue
 		}
 		path, ok := processExecutablePath(entry.ProcessID)
-		if !ok || isCodexDesktopExecutable(path) {
+		if isCodexDesktopProcess(name, path, ok) {
 			return true
 		}
+	}
+	return false
+}
+
+// isCodexDesktopProcess recognizes both names the Desktop main program has
+// used. Codex.exe is also the name of the command-line tool and app-server, so
+// it counts only in an "app" folder, as in install.ps1. If the path cannot be
+// read, assume Desktop is open, so cleanup waits.
+func isCodexDesktopProcess(name, path string, pathKnown bool) bool {
+	switch {
+	case strings.EqualFold(name, "ChatGPT.exe"):
+		return !pathKnown || isCodexDesktopExecutable(path)
+	case strings.EqualFold(name, "Codex.exe"):
+		return !pathKnown || strings.HasSuffix(strings.ToLower(filepath.Clean(path)), `\app\codex.exe`)
 	}
 	return false
 }
