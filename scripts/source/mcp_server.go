@@ -53,11 +53,6 @@ type threadControlInput struct {
 	ThreadID string `json:"thread_id" jsonschema:"Codex task identifier from the current retry queue"`
 }
 
-type switchAccountSessionInput struct {
-	SessionID string `json:"session_id" jsonschema:"Codex account session identifier from list_account_sessions"`
-	AccountID string `json:"account_id" jsonschema:"Target personal or business workspace account identifier from list_account_sessions"`
-}
-
 func runManagementMCP(dataDir string) error {
 	service := newManagementService(dataDir)
 	server := newManagementMCPServer(service)
@@ -245,28 +240,6 @@ func newManagementMCPServer(service *managementService) *mcp.Server {
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input threadControlInput) (*mcp.CallToolResult, ManagementSnapshot, error) {
 		snapshot, err := service.dismissRetry(input.ThreadID, time.Now().UTC())
 		return nil, snapshot, err
-	})
-
-	mcp.AddTool(server, &mcp.Tool{
-		Meta:        managementToolMeta(),
-		Name:        "list_account_sessions",
-		Title:       "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces",
-		Description: "從共用 Codex 後端查詢目前可用的個人帳號與商務工作區清單。 / Query available personal and business workspaces from the shared Codex backend.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false), Title: "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces"},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, AccountSessionListResult, error) {
-		result, err := service.listAccountSessions(ctx, true)
-		return nil, result, err
-	})
-
-	mcp.AddTool(server, &mcp.Tool{
-		Meta:        managementToolMeta(),
-		Name:        "switch_account_session",
-		Title:       "切換 Codex 帳號或工作區 / Switch Codex account or workspace",
-		Description: "透過共用 Codex 後端在個人帳號與商務工作區之間切換。 / Switch between personal and business workspaces through the shared Codex backend.",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPointer(false), IdempotentHint: true, OpenWorldHint: boolPointer(false), Title: "切換 Codex 帳號或工作區 / Switch Codex account or workspace"},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input switchAccountSessionInput) (*mcp.CallToolResult, AccountSessionSwitchResult, error) {
-		result, err := service.switchAccountSession(ctx, input.SessionID, input.AccountID)
-		return nil, result, err
 	})
 
 	return server

@@ -26,6 +26,7 @@
 - **`controller_unavailable` 根因**：桌面傳輸檢查的 PowerShell 在機器忙碌時超過 8 秒被中止，而生命週期探測的預算只有 5 秒。檢查逾時放寬為 20 秒、探測預算為 45 秒，逾時改回報 `controller_timeout`。
 
 ### Security
+- 暫時移除尚未發布的 Codex 帳號與工作區切換（`79bb539`）。原版本讓模型可以透過 MCP 直接切換，也沒有確認連線的後端身分。加強防護並通過審查後再重新加入。
 - 面板打包移除 Zod 的動態 `Function`（CodeQL `js/bad-code-sanitization`），並在建置時檢查產出不含 `new Function(`。
 
 ## [1.2.0] - 2026-10-17

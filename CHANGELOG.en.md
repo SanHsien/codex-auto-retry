@@ -26,6 +26,7 @@ English | [繁體中文](CHANGELOG.md)
 - **Root cause of `controller_unavailable`**: the PowerShell desktop-transport check was killed after 8 seconds on a busy machine, while the lifecycle probe that contains it only had 5. The check now allows 20 seconds, the probe 45, and a timeout is reported as `controller_timeout`.
 
 ### Security
+- Temporarily removed the unreleased Codex account and workspace switcher (`79bb539`). It let a model switch directly through MCP and did not verify the backend it connected to. It will return after it has been hardened and reviewed.
 - The panel bundle no longer contains Zod's dynamic `Function` (CodeQL `js/bad-code-sanitization`); the build fails if the output contains `new Function(`.
 
 ## [1.2.0] - 2026-10-17
