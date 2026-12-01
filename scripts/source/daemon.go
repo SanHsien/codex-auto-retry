@@ -689,7 +689,7 @@ func retryThreadIsActive(status string) bool {
 
 func (d *daemon) advanceInactiveAwaitingLocked(threadID string, thread ThreadState, now time.Time, status string) {
 	awaiting := thread.Awaiting
-	if awaiting == nil {
+	if awaiting == nil || d.skipScriptedRunLocked(threadID, awaiting.RolloutPath, thread) {
 		return
 	}
 	nextAttempt := awaiting.Attempt + 1

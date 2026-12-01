@@ -10,6 +10,9 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Changed
+- **`codex exec` tasks are no longer continued automatically**: the `codex exec` process exits when its turn fails, so nothing receives the result of an automatic retry. It only used quota and could duplicate the caller's own retry. A task is now skipped when `source` in the `session_meta` record on the first line of its session file is `exec`. If a continued turn disappears, it is not queued again either. On startup, the watchdog clears saved `exec` retries that could still be sent automatically, including manual restarts that have not been sent yet. Conversations started in Desktop or the interactive CLI are unaffected, and a task is still retried if its source cannot be read. A conversation created by `codex exec` still counts as `exec` if you later continue it in Desktop or the CLI. Find Interrupted can usually list skipped tasks from the last 24 hours so you can restart them, except those with an active goal, a very large session file, or a continued turn that disappeared before recording a result. If sending a manual restart fails, it may be sent again, but if the continued turn fails, it is not retried automatically.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
