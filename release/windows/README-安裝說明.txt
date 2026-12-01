@@ -1,4 +1,4 @@
-Codex Auto Retry 1.2.0 - Windows x64 安裝說明 / Installation Guide
+Codex Auto Retry 1.3.0 - Windows x64 安裝說明 / Installation Guide
 ==================================================================
 
 （English version follows the Chinese section.）
@@ -30,8 +30,14 @@ Codex Auto Retry 1.2.0 - Windows x64 安裝說明 / Installation Guide
 6. 驗證是否安裝成功：
    開啟 Codex App 新建一個任務，傳送提示詞：「開啟 Codex Auto Retry 管理面板」。若能正常彈出內嵌管理面板並顯示心跳健康，即代表就緒！
 
-版本特性說明（1.2.0）
+版本特性說明（1.3.0）
 --------------------
+1.3.0 新增與修正：
+- 面板會顯示額度預計恢復的時間，並用一句話說明任務停止的原因與下一步；停止的任務可以按「放棄」移出佇列。
+- 修正背景服務反覆讀取整個 codex.exe（約 400 MB），以及閒置時反覆重寫狀態檔。
+- 修正共用後端清理容易逾時並反覆重試；Codex 開著或有其他程式連線時，會保留後端，等全部關閉後再清理。
+- 支援新版 Codex Desktop（26.1117 以上）的後端判斷；額度用完時，會等到重置後再重試。
+
 1.2.0 新增：
 - 單一執行檔雙擊改為開啟圖形化「安裝與控制中心」視窗（installer-gui.ps1），支援勾選建立桌面捷徑、直接開啟設定與日誌資料夾、檢視 daemon.log 與即時檢視安裝輸出。
 - 安裝時自動建立 Windows「開始功能表 > Codex Auto Retry」捷徑資料夾與目前使用者的「已安裝的應用程式」登錄項目（HKCU Uninstall），解除安裝時自動清理。

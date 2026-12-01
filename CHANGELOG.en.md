@@ -10,6 +10,8 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-01
+
 ### Added
 - **Panel: see each task's state at a glance**: tasks waiting for quota show when it is expected back, stopped tasks explain the reason and next step in one plain sentence and expand to "Technical details" (task ID, failure class, reason code, failed/stopped/quota-reset times); stopped tasks get a Dismiss (bin) button and an MCP tool `dismiss_retry` that only removes the queue entry and never touches the Codex task; the panel no longer scrolls horizontally at phone width.
 
