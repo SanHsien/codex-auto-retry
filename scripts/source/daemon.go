@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -44,6 +46,7 @@ type daemon struct {
 	sharedAppServerMemoryGuardTriggered bool
 	lastSharedAppServerMemoryCheck      time.Time
 	sharedCleanupRetryAt                time.Time
+	savedState                          savedStateRecord
 	writeState                          func(string, any) error
 	writeStatusFile                     func(string, any) error
 	newTicker                           func(time.Duration) (<-chan time.Time, func())
@@ -337,7 +340,33 @@ func (d *daemon) cancelOnUrgentRequest(ctx context.Context, cancel context.Cance
 	return result
 }
 
+// savedStateRecord identifies the last state file written successfully. File
+// size and modification time reveal outside changes.
+type savedStateRecord struct {
+	hash    [sha256.Size]byte
+	size    int64
+	modTime time.Time
+	valid   bool
+}
+
+func (d *daemon) stateAlreadySaved(hash [sha256.Size]byte) bool {
+	saved := d.savedState
+	if !saved.valid || saved.hash != hash {
+		return false
+	}
+	info, err := os.Stat(d.statePath)
+	return err == nil && info.Size() == saved.size && info.ModTime().Equal(saved.modTime)
+}
+
+// persistStateLocked saves changes immediately, but does not rewrite and flush
+// the multi-megabyte file when nothing has changed.
 func (d *daemon) persistStateLocked() error {
+	data, marshalErr := json.Marshal(d.state)
+	hash := sha256.Sum256(data)
+	if marshalErr == nil && d.stateAlreadySaved(hash) {
+		return nil
+	}
+	d.savedState = savedStateRecord{}
 	writer := d.writeState
 	if writer == nil {
 		writer = writeJSONAtomic
@@ -346,6 +375,9 @@ func (d *daemon) persistStateLocked() error {
 		d.stateWriteDeferred = true
 		d.lastError = "state_write_deferred"
 		return err
+	}
+	if info, err := os.Stat(d.statePath); err == nil && marshalErr == nil {
+		d.savedState = savedStateRecord{hash: hash, size: info.Size(), modTime: info.ModTime(), valid: true}
 	}
 	if d.stateWriteDeferred {
 		d.stateWriteDeferred = false
