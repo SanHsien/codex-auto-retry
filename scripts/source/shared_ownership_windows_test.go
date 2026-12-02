@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,11 +19,28 @@ import (
 )
 
 func runSharedOwnershipChild() {
+	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD") == "1" {
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD=0")
+		child.Stdin = os.Stdin
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stdout, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, child.Process.Pid)
+		_ = child.Wait()
+		return
+	}
 	_, _ = os.Stdout.WriteString("ready\n")
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }
 
 func sharedOwnershipChild(t *testing.T, endpoint string) (context.Context, sharedServerState) {
+	t.Helper()
+	return startSharedOwnershipChild(t, endpoint, nil)
+}
+
+func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *windows.Handle) (context.Context, sharedServerState) {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -29,6 +50,9 @@ func sharedOwnershipChild(t *testing.T, endpoint string) (context.Context, share
 	t.Cleanup(cancel)
 	child := exec.CommandContext(ctx, executable, sharedServerStartArguments(endpoint, "")...)
 	child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_CHILD=1")
+	if grandchild != nil {
+		child.Env = append(child.Env, "CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD=1")
+	}
 	input, err := child.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -41,8 +65,27 @@ func sharedOwnershipChild(t *testing.T, endpoint string) (context.Context, share
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); _ = input.Close(); _ = child.Wait() })
-	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "ready\n" {
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil {
 		t.Fatalf("ownership child failed to start: %q, %v", line, err)
+	}
+	if grandchild != nil {
+		pid, parseErr := strconv.Atoi(strings.TrimSpace(line))
+		if parseErr != nil || pid <= 0 {
+			t.Fatalf("grandchild failed to start: %q", line)
+		}
+		handle, openErr := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		t.Cleanup(func() {
+			_ = input.Close()
+			_, _ = windows.WaitForSingleObject(handle, 5000)
+			_ = windows.CloseHandle(handle)
+		})
+		*grandchild = handle
+	} else if line != "ready\n" {
+		t.Fatalf("ownership child failed to start: %q", line)
 	}
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(child.Process.Pid))
 	if err != nil {
@@ -128,13 +171,25 @@ func TestSharedOwnershipIgnoresUndefinedExitTime(t *testing.T) {
 
 func TestSharedServerCommandMatches(t *testing.T) {
 	const endpoint = "ws://127.0.0.1:4962"
+	launcherCommand := func(override string) string {
+		return windows.ComposeCommandLine(append([]string{"C:\\Program Files\\Codex\\codex.exe"}, sharedServerStartArguments(endpoint, override)...))
+	}
+	base := launcherCommand("")
 	for _, tc := range []struct {
 		name    string
 		command string
 		want    bool
 	}{
-		{"separate", `"C:\Program Files\Codex\codex.exe" -c "key=\"some value\"" app-server --listen "` + endpoint + `"`, true},
-		{"equals", `codex.exe "app-server" --listen=` + endpoint, true},
+		{"launcher", base, true},
+		{"launcher MCP override", launcherCommand(`mcp_servers.codex_app={"command"="some path\cmd.exe"}`), true},
+		{"equals", `codex.exe "app-server" --listen=` + endpoint, false},
+		{"missing value after equals", "codex.exe app-server --listen=" + endpoint + " --config", false},
+		{"missing value", base + " --config", false},
+		{"help", base + " --help", false},
+		{"short help", base + " -h", false},
+		{"version", base + " --version", false},
+		{"unknown flag", base + " --other", false},
+		{"unrelated override", launcherCommand("other=value"), false},
 		{"prefix", "codex.exe app-server --listen " + endpoint + "0", false},
 		{"subcommand prefix", "codex.exe fake-app-server --listen " + endpoint, false},
 		{"other subcommand", "codex.exe exec app-server --listen " + endpoint, false},
@@ -151,6 +206,60 @@ func TestSharedServerCommandMatches(t *testing.T) {
 				t.Fatalf("command match = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStopOwnedTerminatesGrandchild(t *testing.T) {
+	listener := newTestLoopbackListener(t)
+	defer listener.Close()
+	config := defaultConfig()
+	config.SharedAppServerPort = listener.Addr().(*net.TCPAddr).Port
+	manager := newSharedServerManager(config, t.TempDir(), nil)
+	var grandchild windows.Handle
+	ctx, child := startSharedOwnershipChild(t, manager.Endpoint(), &grandchild)
+	state := ownedStateFixture(t, manager, child.Executable, child.PID)
+	state.StartedAt = child.StartedAt
+	if err := writeJSONAtomic(filepath.Join(manager.dataDir, "shared-server.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StopOwned(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := windows.WaitForSingleObject(grandchild, 0); err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Fatalf("grandchild survived cleanup: wait status=%d, err=%v", status, err)
+	}
+}
+
+func TestSharedServerMigrationUsesVerifiedHandle(t *testing.T) {
+	fake := newFakeAppServer(t, "019fa94e-0103-7183-b405-36bd307b6db7")
+	config := defaultConfig()
+	config.SharedAppServerPort = endpointPort(fake.endpoint())
+	manager := newSharedServerManager(config, t.TempDir(), nil)
+	ctx, child := sharedOwnershipChild(t, manager.Endpoint())
+	state := ownedStateFixture(t, manager, child.Executable, child.PID)
+	state.StartedAt = child.StartedAt
+	if err := writeJSONAtomic(filepath.Join(manager.dataDir, "shared-server.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	verify, terminate := stopOwnedOwnershipProbe, stopOwnedTerminate
+	t.Cleanup(func() { stopOwnedOwnershipProbe, stopOwnedTerminate = verify, terminate })
+	var verified windows.Handle
+	stopOwnedOwnershipProbe = func(ctx context.Context, handle windows.Handle, state sharedServerState) bool {
+		if !verify(ctx, handle, state) {
+			return false
+		}
+		verified = handle
+		return true
+	}
+	stopped := errors.New("test stopped before backend restart")
+	stopOwnedTerminate = func(_ context.Context, handle windows.Handle) error {
+		if verified == 0 || handle != verified {
+			t.Fatalf("migration termination handle %v differs from verified handle %v", handle, verified)
+		}
+		return stopped
+	}
+	if err := manager.migrateLegacyLaunch(ctx); !errors.Is(err, stopped) {
+		t.Fatalf("migration did not reach verified termination: %v", err)
 	}
 }
 

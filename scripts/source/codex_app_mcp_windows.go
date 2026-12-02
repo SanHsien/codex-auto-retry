@@ -16,6 +16,8 @@ import (
 	"strings"
 )
 
+const codexAppMCPOverridePrefix = "mcp_servers.codex_app="
+
 // The Desktop app passes the bundled codex_app MCP definition to its app
 // server as a -c override. A shared server does not receive Desktop's
 // command-line construction, so it must reproduce the same effective entry.
@@ -169,7 +171,7 @@ func codexAppMCPOverrideFromFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "mcp_servers.codex_app=" + value, nil
+	return codexAppMCPOverridePrefix + value, nil
 }
 
 func jsonToTOMLInline(raw []byte) (string, error) {

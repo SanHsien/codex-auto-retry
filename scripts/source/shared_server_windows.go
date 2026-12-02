@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -433,12 +434,12 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 			return errSharedServerPortConflict
 		}
 		defer windows.CloseHandle(handle)
-		if !sharedServerProcessMatches(ctx, handle, state) {
+		if !stopOwnedOwnershipProbe(ctx, handle, state) {
 			return errSharedServerPortConflict
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		if err := terminateProcessHandle(stopCtx, handle); err != nil {
+		if err := stopOwnedTerminate(stopCtx, handle); err != nil {
 			return err
 		}
 	}
@@ -548,54 +549,21 @@ func sharedServerProcessMatches(ctx context.Context, handle windows.Handle, stat
 
 func sharedServerCommandMatches(commandLine, endpoint string) bool {
 	args, err := windows.DecomposeCommandLine(commandLine)
-	if err != nil || len(args) < 2 {
+	if err != nil || len(args) == 0 {
 		return false
 	}
-	// The launcher may supply global Codex config overrides before app-server.
-	for args = args[1:]; len(args) > 0; {
-		switch {
-		case args[0] == "-c" || args[0] == "--config":
-			if len(args) < 2 {
-				return false
-			}
-			args = args[2:]
-		case strings.HasPrefix(args[0], "-c=") || strings.HasPrefix(args[0], "--config="):
-			args = args[1:]
-		default:
-			if args[0] != "app-server" {
-				return false
-			}
-			return sharedServerListenMatches(args[1:], endpoint)
-		}
+	args = args[1:] // The executable image is checked separately by handle.
+	base := sharedServerStartArguments(endpoint, "")
+	if slices.Equal(args, base) {
+		return true
 	}
-	return false
-}
-
-func sharedServerListenMatches(args []string, endpoint string) bool {
-	matched := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "--":
-			return matched
-		case arg == "-c" || arg == "--config":
-			i++ // Ignore the config value, even if it looks like an option.
-		case arg == "--listen" || strings.HasPrefix(arg, "--listen="):
-			value := strings.TrimPrefix(arg, "--listen=")
-			if arg == "--listen" {
-				i++
-				if i == len(args) {
-					return false
-				}
-				value = args[i]
-			}
-			if matched || value != endpoint {
-				return false
-			}
-			matched = true
-		}
+	if len(args) != len(base)+2 {
+		return false
 	}
-	return matched
+	override := args[len(args)-3] // The optional -c value precedes --listen.
+	table, ok := strings.CutPrefix(override, codexAppMCPOverridePrefix+"{")
+	return ok && len(table) > 1 && strings.HasSuffix(table, "}") &&
+		slices.Equal(args, sharedServerStartArguments(endpoint, override))
 }
 
 // processCreationTimeMatches closes the PID-reuse window. A state record from
@@ -668,12 +636,7 @@ func (m *sharedServerManager) start(executable string) error {
 		StartedAt: time.Now().UTC(), LaunchMode: sharedServerLaunchMode,
 	}
 	if err := writeJSONAtomic(filepath.Join(m.dataDir, "shared-server.json"), state); err != nil {
-		if command.Process.Kill() == nil {
-			_ = command.Wait()
-		} else {
-			_ = command.Process.Release()
-		}
-		return err
+		return errors.Join(err, discardSharedServerLaunch(command))
 	}
 	if err := command.Process.Release(); err != nil {
 		return err
@@ -682,6 +645,24 @@ func (m *sharedServerManager) start(executable string) error {
 		m.logger.Printf("shared app-server starting pid=%d port=%d", pid, m.config.SharedAppServerPort)
 	}
 	return nil
+}
+
+func discardSharedServerLaunch(command *exec.Cmd) error {
+	// The handle retained by exec.Cmd keeps this process object and its PID
+	// alive while we acquire a handle for the tree walk.
+	handle, err := openSharedServerProcess(command.Process.Pid, windows.PROCESS_TERMINATE)
+	if err == nil {
+		defer windows.CloseHandle(handle)
+		ctx, cancel := context.WithTimeout(context.Background(), stopOwnedTerminateTimeout)
+		defer cancel()
+		err = terminateVerifiedProcessTree(ctx, handle)
+	}
+	if err == nil || command.Process.Kill() == nil {
+		_ = command.Wait()
+	} else {
+		_ = command.Process.Release()
+	}
+	return err
 }
 
 // sharedServerStartArguments keeps the app-server command line in one place so

@@ -52,7 +52,7 @@ var startupSharedServerOwnershipProbe = func(ctx context.Context, manager *share
 
 // Cleanup tests can check the ordering without terminating their own process.
 var stopOwnedOwnershipProbe = sharedServerProcessMatches
-var stopOwnedTerminate = terminateProcessHandle
+var stopOwnedTerminate = terminateVerifiedProcessTree
 
 // sharedServerHasClients reports whether another process is connected to the
 // server. Tests replace it so they never depend on real connections.

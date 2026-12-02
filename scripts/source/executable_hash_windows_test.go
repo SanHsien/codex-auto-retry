@@ -47,6 +47,31 @@ func writeExecutableFixture(t *testing.T, path, content string) {
 	}
 }
 
+func TestExecutableHashRereadsWhenFileIDIsUnavailable(t *testing.T) {
+	reads := countExecutableReads(t)
+	path := filepath.Join(t.TempDir(), "backend.exe")
+	writeExecutableFixture(t, path, "old")
+	old := cachedExecutableHash(path)
+	if old == "" || cachedExecutableHash(path) != old || reads() != 1 {
+		t.Fatal("failed to prime the executable hash cache")
+	}
+
+	query := queryFileInformation
+	t.Cleanup(func() { queryFileInformation = query })
+	queryFileInformation = func(handle windows.Handle, class uint32, out *byte, size uint32) error {
+		if class == windows.FileIdInfo {
+			return windows.ERROR_NOT_SUPPORTED
+		}
+		return query(handle, class, out, size)
+	}
+	writeExecutableFixture(t, path, "new")
+	want := executableHash(path)
+	before := reads()
+	if got := cachedExecutableHash(path); got != want || got == old || reads() != before+1 {
+		t.Fatalf("file-ID failure reused a stale hash: got %q, want %q, full reads %d", got, want, reads())
+	}
+}
+
 func ownedStateFixture(t *testing.T, manager *sharedServerManager, executable string, pid int) sharedServerState {
 	t.Helper()
 	state := sharedServerState{
