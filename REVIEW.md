@@ -63,7 +63,9 @@ gh repo set-default --view
 
 ## 未解風險
 
-R-25 殘餘邊界：已載入 thread 的查詢與切換是分開的 RPC，外部 Codex 用戶端仍可能在其間啟動工作。瀏覽器接手後請在 Codex 確認登入結果。實驗 RPC 的正式主機相容性與原生互動仍待驗收，見 [帳號切換安全邊界](docs/ACCOUNT_SWITCH_SECURITY.md)。
+R-25 第三次獨立審查（`5e0f890`）判定 FIX，確認 S1、S3、S4 已修。第四輪修復（2026-12-03，`8448458`）將本工具的派送鎖延長到瀏覽器登入有終局結果或逾時（U1），限制 shell 啟動等待（U2），將 MCP HMAC 代號綁定清單、改為單次使用並設定兩分鐘效期（U3），保存已確認的取消（U4），將逾期未知結果顯示為帶時間的歷史紀錄並以 Windows 寫透式替換寫入（U5），雙語變更紀錄補列協定限制與待驗收事項（U6）。
+
+R-25 殘餘邊界。公開 RPC 缺少原子式「閒置才切換」，外部用戶端可在活動檢查與送出之間開工。實驗 RPC、原生確認和瀏覽器 SSO 仍待維護者在場驗收。見 [帳號切換安全邊界](docs/ACCOUNT_SWITCH_SECURITY.md)。
 
 - Codex Desktop `26.1117` 以後沒有官方 IPC 恢復通道（2026-11-22 查實），唯一的恢復路徑是共用後端。2026-11-23 維護者電腦已改用共用後端模式並實測接續成立（見 `docs/DECISIONS.md`「2026-11-23」）；但只要 Desktop 不是由安全啟動器（`scripts\launch-codex.ps1`）開的，就會回到官方 stdio、`recovery_mode=none`，只能監看。Desktop 自己開的任務接續、goal-limit 停止仍沒有在真實 host 驗到，見 `ROADMAP.md`。
 - Actions 已啟用 push 觸發：2026-10-30 唯讀查詢確認 `855973b2f350377ea598cceea9369fc8bc565b14` 的 [CI run 40745326049](https://github.com/SanHsien/codex-auto-retry/actions/runs/40745326049) 為 `event=push`、`conclusion=success`（建立於 2026-10-28 18:27:41 UTC，即臺北時間 2026-10-29）。舊的 fork workflow 停用敘述已過期；不需再以手動觸發作為固定補救。`go test -race` 的 gcc 需求不變，此次本機維護驗收不涵蓋競態測試。
