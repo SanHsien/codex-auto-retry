@@ -107,3 +107,27 @@ func TestManagementSnapshotRefreshesChangedState(t *testing.T) {
 	}
 	check(first)
 }
+
+func TestManagementSnapshotRereadsWhenFileIDIsUnavailable(t *testing.T) {
+	path := newManagementService(t.TempDir()).statePath
+	if err := os.WriteFile(path, []byte(`{"initialized":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var cache stateSnapshotCache
+	if _, err := cache.loadThreads(path); err != nil || cache.threads == nil {
+		t.Fatalf("could not prime snapshot cache: %v", err)
+	}
+	query := queryFileInformation
+	t.Cleanup(func() { queryFileInformation = query })
+	queryFileInformation = func(handle windows.Handle, class uint32, out *byte, size uint32) error {
+		if class == windows.FileIdInfo {
+			return windows.ERROR_ACCESS_DENIED
+		}
+		return query(handle, class, out, size)
+	}
+	cache.threads["stale"] = ThreadState{}
+	threads, err := cache.loadThreads(path)
+	if err != nil || len(threads) != 0 || cache.threads != nil {
+		t.Fatalf("unconfirmed identity reused or repopulated cache: threads=%v cached=%v err=%v", threads, cache.threads, err)
+	}
+}

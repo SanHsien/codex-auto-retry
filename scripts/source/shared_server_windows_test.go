@@ -93,10 +93,7 @@ func TestSharedServerPortPreflightClassifiesWindowsErrors(t *testing.T) {
 }
 
 func TestSharedServerPortPreflightDetectsOccupiedPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newTestLoopbackListener(t)
 	defer listener.Close()
 	port := listener.Addr().(*net.TCPAddr).Port
 	if err := checkSharedServerPort(port); !errors.Is(err, errSharedServerPortConflict) {
@@ -105,10 +102,7 @@ func TestSharedServerPortPreflightDetectsOccupiedPort(t *testing.T) {
 }
 
 func TestSelectAvailableSharedServerPortSkipsOccupiedPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newTestLoopbackListener(t)
 	defer listener.Close()
 	preferred := listener.Addr().(*net.TCPAddr).Port
 	selected, err := selectAvailableSharedServerPort(preferred)
@@ -124,10 +118,7 @@ func TestSelectAvailableSharedServerPortSkipsOccupiedPort(t *testing.T) {
 }
 
 func TestSelectAvailableSharedServerPortKeepsFreePreferredPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newTestLoopbackListener(t)
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
 	selected, err := selectAvailableSharedServerPort(port)

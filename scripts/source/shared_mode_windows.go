@@ -50,19 +50,15 @@ var startupSharedServerOwnershipProbe = func(ctx context.Context, manager *share
 	return manager.ownsProcess(ctx, state)
 }
 
-// Cleanup uses these variables so its checks can be tested without starting
-// PowerShell or terminating a real process.
-var stopOwnedOwnershipProbe = func(ctx context.Context, manager *sharedServerManager, state sharedServerState) bool {
-	return manager.ownsProcess(ctx, state)
-}
-var stopOwnedTerminate = terminateProcessTree
+// Cleanup tests can check the ordering without terminating their own process.
+var stopOwnedOwnershipProbe = sharedServerProcessMatches
+var stopOwnedTerminate = terminateProcessHandle
 
 // sharedServerHasClients reports whether another process is connected to the
 // server. Tests replace it so they never depend on real connections.
 var sharedServerHasClients = liveSharedServerHasClients
 
-// Once taskkill starts, do not let an expiring cleanup deadline stop it partway
-// through the process tree.
+// Once termination starts, allow time for Windows to finish it.
 const stopOwnedTerminateTimeout = 5 * time.Second
 
 var startupSharedServerEndpointProbe = func(ctx context.Context, endpoint string) error {
@@ -345,9 +341,10 @@ func (m *sharedServerManager) shouldDeferStop() bool {
 // program, such as a command-line client, is connected to it. If connections
 // cannot be read, assume the server is in use.
 func (m *sharedServerManager) liveServerInUse(state sharedServerState) bool {
-	if !processIsRunning(state.PID) {
-		return false
-	}
+	return processIsRunning(state.PID) && m.serverHasPotentialUsers(state)
+}
+
+func (m *sharedServerManager) serverHasPotentialUsers(state sharedServerState) bool {
 	if m.desktopIsRunning() {
 		return true
 	}
@@ -433,7 +430,7 @@ func (m *sharedServerManager) ownedLegacyEndpoints(ctx context.Context) []string
 	if err != nil || !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if processIsRunning(state.PID) && !stopOwnedOwnershipProbe(ctx, m, state) {
+	if processIsRunning(state.PID) && !m.ownsProcess(ctx, state) {
 		return nil
 	}
 	return []string{state.Endpoint}
@@ -479,46 +476,48 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 	if !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if m.liveServerInUse(state) {
-		// Do not terminate a live server that Desktop or another client may be using.
-		return errSharedServerMigrationDeferred
-	}
-	if processIsRunning(state.PID) {
-		// A live PID must still prove ownership before it can be terminated. A
-		// dead PID, however, cannot be confused with another process and its
-		// stale state file is safe to remove. Older state records without a
-		// creation timestamp are explicitly unknown rather than silently treated
-		// as cleaned; this prevents an unrelated PID from being terminated while
-		// keeping the unresolved state visible for a deliberate repair.
-		if state.StartedAt.IsZero() {
-			return errSharedServerOwnershipUnknown
-		}
-		if !stopOwnedOwnershipProbe(ctx, m, state) {
-			return errSharedServerOwnershipUnknown
-		}
-		if !executableMatchesNow(state) {
-			// Drop the stale entry so later checks do not reach this point again
-			// and reread the whole file each time.
-			resetExecutableHashCache()
-			return errSharedServerOwnershipUnknown
-		}
-		// The checks above can take seconds, so make sure nothing started using
-		// the server in the meantime.
-		if m.liveServerInUse(state) {
-			return errSharedServerMigrationDeferred
-		}
-		if err := ctx.Err(); err != nil {
+	handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
+	if err == nil {
+		defer windows.CloseHandle(handle)
+		if err := m.stopOwnedProcess(ctx, handle, state); err != nil {
 			return err
 		}
-		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
-		err := stopOwnedTerminate(terminateCtx, state.PID)
-		cancel()
-		if err != nil {
-			return err
-		}
+	} else if !processGoneError(err) {
+		return errSharedServerOwnershipUnknown
 	}
 	_ = os.Remove(filepath.Join(m.dataDir, "shared-server.json"))
 	return nil
+}
+
+func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windows.Handle, state sharedServerState) error {
+	running, err := processHandleRunning(handle)
+	if err != nil {
+		return errSharedServerOwnershipUnknown
+	}
+	if !running {
+		return nil
+	}
+	if m.serverHasPotentialUsers(state) {
+		return errSharedServerMigrationDeferred
+	}
+	if !stopOwnedOwnershipProbe(ctx, handle, state) {
+		return errSharedServerOwnershipUnknown
+	}
+	if !executableMatchesNow(state) {
+		// Refresh the cached hash before later checks decide whether to try again.
+		resetExecutableHashCache()
+		return errSharedServerOwnershipUnknown
+	}
+	// Recheck client usage after the potentially slow executable read.
+	if m.serverHasPotentialUsers(state) {
+		return errSharedServerMigrationDeferred
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+	defer cancel()
+	return stopOwnedTerminate(terminateCtx, handle)
 }
 
 func setOwnedSharedEnvironment(dataDir, desired string) (sharedEnvironmentResult, error) {

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestCodexDesktopProcessIdentity(t *testing.T) {
@@ -93,14 +95,14 @@ func newStopFixture(t *testing.T) *stopFixture {
 		stopOwnedOwnershipProbe, stopOwnedTerminate, sharedServerHasClients = probe, terminate, clients
 		resetExecutableHashCache()
 	})
-	stopOwnedOwnershipProbe = func(context.Context, *sharedServerManager, sharedServerState) bool {
+	stopOwnedOwnershipProbe = func(context.Context, windows.Handle, sharedServerState) bool {
 		f.probes++
 		if f.onProbe != nil {
 			f.onProbe()
 		}
 		return true
 	}
-	stopOwnedTerminate = func(ctx context.Context, _ int) error {
+	stopOwnedTerminate = func(ctx context.Context, _ windows.Handle) error {
 		f.terminated++
 		if f.onStop != nil {
 			f.onStop(ctx)

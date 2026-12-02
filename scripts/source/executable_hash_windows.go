@@ -18,11 +18,25 @@ var hashExecutableFile = hashFileContents
 // fileIdentity changes when a file is replaced or written. changeTime
 // also moves when a writer restores the size and last write time.
 type fileIdentity struct {
-	volume     uint32
-	fileIndex  uint64
+	id         fileIDInfo
 	size       uint64
 	lastWrite  int64
 	changeTime int64
+}
+
+// These structures match the Windows FILE_ID_INFO and FILE_STANDARD_INFO layouts.
+type fileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
+}
+
+type fileStandardInfo struct {
+	AllocationSize int64
+	EndOfFile      int64
+	NumberOfLinks  uint32
+	DeletePending  byte
+	Directory      byte
+	_              uint16
 }
 
 // fileBasicInfo matches the Windows FILE_BASIC_INFO layout.
@@ -52,22 +66,31 @@ func resetExecutableHashCache() {
 	executableHashCache.hash = ""
 }
 
+var queryFileInformation = windows.GetFileInformationByHandleEx
+
 func readFileIdentity(file *os.File) (fileIdentity, error) {
 	handle := windows.Handle(file.Fd())
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+	var id fileIDInfo
+	if err := queryFileInformation(
+		handle, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)),
+	); err != nil {
+		return fileIdentity{}, err
+	}
+	var standard fileStandardInfo
+	if err := queryFileInformation(
+		handle, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&standard)), uint32(unsafe.Sizeof(standard)),
+	); err != nil {
 		return fileIdentity{}, err
 	}
 	var basic fileBasicInfo
-	if err := windows.GetFileInformationByHandleEx(
+	if err := queryFileInformation(
 		handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)),
 	); err != nil {
 		return fileIdentity{}, err
 	}
 	return fileIdentity{
-		volume:     info.VolumeSerialNumber,
-		fileIndex:  uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow),
-		size:       uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow),
+		id:         id,
+		size:       uint64(standard.EndOfFile),
 		lastWrite:  basic.LastWriteTime,
 		changeTime: basic.ChangeTime,
 	}, nil

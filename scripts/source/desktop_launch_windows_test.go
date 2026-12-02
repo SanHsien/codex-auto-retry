@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +29,7 @@ func TestSafeLauncherRequiresRPCInitialization(t *testing.T) {
 	for _, scenario := range []string{"healthy", "stalled", "error", "oversized"} {
 		t.Run(scenario, func(t *testing.T) {
 			upgrader := websocket.Upgrader{}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newTestLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := upgrader.Upgrade(w, r, nil)
 				if err != nil {
 					return

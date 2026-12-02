@@ -22,6 +22,18 @@ const liveTestEnvironmentPrefix = "CODEX_AUTO_RETRY_"
 // Even an interrupted test suite must never change the live Desktop route or
 // leave values behind in the live user environment.
 func TestMain(m *testing.M) {
+	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD") == "1" {
+		runSharedOwnershipChild()
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "/PID" {
+		if marker := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_TEST_TASKKILL"); marker != "" {
+			if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+			}
+			os.Exit(1)
+		}
+	}
 	if marker := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_TEST_SHELL"); marker != "" && len(os.Args) > 1 && os.Args[1] == "-NoProfile" {
 		if err := os.WriteFile(marker, nil, 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, err)

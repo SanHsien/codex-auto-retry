@@ -134,7 +134,7 @@ func newFakeAppServer(t *testing.T, threadID string) *fakeAppServer {
 			}
 		}
 	})
-	fake.server = httptest.NewServer(handler)
+	fake.server = newTestLoopbackServer(t, handler)
 	t.Cleanup(fake.server.Close)
 	return fake
 }

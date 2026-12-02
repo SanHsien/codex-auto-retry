@@ -7,11 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -31,17 +30,44 @@ func hiddenInheritedConsoleAttributes() *syscall.SysProcAttr {
 	}
 }
 
-func terminateProcessTree(ctx context.Context, pid int) error {
-	if pid <= 0 {
-		return fmt.Errorf("invalid process id: %d", pid)
+func processHandleRunning(handle windows.Handle) (bool, error) {
+	result, err := windows.WaitForSingleObject(handle, 0)
+	if err != nil {
+		return false, err
 	}
-	command := exec.CommandContext(ctx, "taskkill.exe", "/PID", strconv.Itoa(pid), "/T", "/F")
-	command.Stdin = nil
-	command.Stdout = nil
-	command.Stderr = nil
-	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	if err := command.Run(); err != nil && processIsRunning(pid) {
-		return fmt.Errorf("terminate process tree %d: %w", pid, err)
+	switch result {
+	case uint32(windows.WAIT_TIMEOUT):
+		return true, nil
+	case windows.WAIT_OBJECT_0:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected process wait result: %d", result)
+	}
+}
+
+func terminateProcessHandle(ctx context.Context, handle windows.Handle) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	running, err := processHandleRunning(handle)
+	if err != nil || !running {
+		return err
+	}
+	if err := windows.TerminateProcess(handle, 1); err != nil {
+		// The process can exit on its own between the wait and termination.
+		if running, waitErr := processHandleRunning(handle); waitErr == nil && !running {
+			return nil
+		}
+		return err
+	}
+	deadline, _ := ctx.Deadline() // Both callers bound the termination wait.
+	waitMillis := max(time.Until(deadline).Milliseconds(), 0)
+	result, err := windows.WaitForSingleObject(handle, uint32(waitMillis))
+	if err != nil {
+		return err
+	}
+	if result != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("waiting for process termination: result %d", result)
 	}
 	return nil
 }

@@ -420,18 +420,25 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 	if !m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
 		return nil
 	}
-	if codexDesktopRunning() {
+	if m.desktopIsRunning() {
 		return errSharedServerMigrationDeferred
 	}
 	if m.probe(ctx) == nil {
 		if !validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) ||
-			!m.SupportsHome(state.CodexHome) || !m.ownsProcess(ctx, state) {
+			!m.SupportsHome(state.CodexHome) {
+			return errSharedServerPortConflict
+		}
+		handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
+		if err != nil {
+			return errSharedServerPortConflict
+		}
+		defer windows.CloseHandle(handle)
+		if !sharedServerProcessMatches(ctx, handle, state) {
 			return errSharedServerPortConflict
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		err = terminateProcessTree(stopCtx, state.PID)
-		cancel()
-		if err != nil {
+		defer cancel()
+		if err := terminateProcessHandle(stopCtx, handle); err != nil {
 			return err
 		}
 	}
@@ -489,9 +496,29 @@ var ownershipRequiredProcs = []*windows.LazyProc{
 	modTransportNTDLL.NewProc("NtQueryInformationProcess"),
 }
 
+var ownershipGetProcessTimes = windows.GetProcessTimes
+
 func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServerState) bool {
-	if ctx.Err() != nil || state.PID <= 0 || uint64(state.PID) > uint64(^uint32(0)) ||
-		state.StartedAt.IsZero() || state.Executable == "" || state.Endpoint == "" {
+	if ctx.Err() != nil {
+		return false
+	}
+	handle, err := openSharedServerProcess(state.PID, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(handle)
+	return sharedServerProcessMatches(ctx, handle, state)
+}
+
+func openSharedServerProcess(pid int, extraAccess uint32) (windows.Handle, error) {
+	if pid <= 0 || uint64(pid) > uint64(^uint32(0)) {
+		return 0, windows.ERROR_INVALID_PARAMETER
+	}
+	return windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE|extraAccess, false, uint32(pid))
+}
+
+func sharedServerProcessMatches(ctx context.Context, handle windows.Handle, state sharedServerState) bool {
+	if ctx.Err() != nil || state.StartedAt.IsZero() || state.Executable == "" || state.Endpoint == "" {
 		return false
 	}
 	for _, proc := range ownershipRequiredProcs {
@@ -499,16 +526,10 @@ func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServe
 			return false
 		}
 	}
-	// Hold one handle so all three checks describe the same process, even if
-	// the PID is reused during the check.
-	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(state.PID))
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(handle)
 	var created, exited, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil ||
-		created == (windows.Filetime{}) || exited != (windows.Filetime{}) {
+	// Windows does not define the exit timestamp of a running process.
+	if err := ownershipGetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil ||
+		created == (windows.Filetime{}) {
 		return false
 	}
 	if !processCreationTimeMatches(state.StartedAt, time.Unix(0, created.Nanoseconds())) {
@@ -518,9 +539,63 @@ func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServe
 	if image == "" || !strings.EqualFold(filepath.Clean(image), filepath.Clean(state.Executable)) {
 		return false
 	}
-	commandLine := strings.ToLower(processCommandLine(handle))
-	return ctx.Err() == nil && strings.Contains(commandLine, "app-server") &&
-		strings.Contains(commandLine, strings.ToLower(state.Endpoint))
+	if !sharedServerCommandMatches(processCommandLine(handle), state.Endpoint) {
+		return false
+	}
+	running, err := processHandleRunning(handle)
+	return err == nil && running && ctx.Err() == nil
+}
+
+func sharedServerCommandMatches(commandLine, endpoint string) bool {
+	args, err := windows.DecomposeCommandLine(commandLine)
+	if err != nil || len(args) < 2 {
+		return false
+	}
+	// The launcher may supply global Codex config overrides before app-server.
+	for args = args[1:]; len(args) > 0; {
+		switch {
+		case args[0] == "-c" || args[0] == "--config":
+			if len(args) < 2 {
+				return false
+			}
+			args = args[2:]
+		case strings.HasPrefix(args[0], "-c=") || strings.HasPrefix(args[0], "--config="):
+			args = args[1:]
+		default:
+			if args[0] != "app-server" {
+				return false
+			}
+			return sharedServerListenMatches(args[1:], endpoint)
+		}
+	}
+	return false
+}
+
+func sharedServerListenMatches(args []string, endpoint string) bool {
+	matched := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return matched
+		case arg == "-c" || arg == "--config":
+			i++ // Ignore the config value, even if it looks like an option.
+		case arg == "--listen" || strings.HasPrefix(arg, "--listen="):
+			value := strings.TrimPrefix(arg, "--listen=")
+			if arg == "--listen" {
+				i++
+				if i == len(args) {
+					return false
+				}
+				value = args[i]
+			}
+			if matched || value != endpoint {
+				return false
+			}
+			matched = true
+		}
+	}
+	return matched
 }
 
 // processCreationTimeMatches closes the PID-reuse window. A state record from
@@ -586,9 +661,6 @@ func (m *sharedServerManager) start(executable string) error {
 		return err
 	}
 	pid := command.Process.Pid
-	if err := command.Process.Release(); err != nil {
-		return err
-	}
 	state := sharedServerState{
 		PID: pid, Endpoint: m.endpoint, CodexHome: m.codexHome,
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
@@ -596,7 +668,14 @@ func (m *sharedServerManager) start(executable string) error {
 		StartedAt: time.Now().UTC(), LaunchMode: sharedServerLaunchMode,
 	}
 	if err := writeJSONAtomic(filepath.Join(m.dataDir, "shared-server.json"), state); err != nil {
-		_ = terminateProcessTree(context.Background(), pid)
+		if command.Process.Kill() == nil {
+			_ = command.Wait()
+		} else {
+			_ = command.Process.Release()
+		}
+		return err
+	}
+	if err := command.Process.Release(); err != nil {
 		return err
 	}
 	if m.logger != nil {
