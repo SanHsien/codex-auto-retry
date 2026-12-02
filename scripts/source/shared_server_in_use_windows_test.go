@@ -165,6 +165,33 @@ func TestStopOwnedCancelledDuringChecksDoesNotTerminate(t *testing.T) {
 	}
 }
 
+func TestStopOwnedReportsExclusiveRecordReadFailure(t *testing.T) {
+	f := newStopFixture(t)
+	stateHandle, err := windows.CreateFile(windows.StringToUTF16Ptr(f.statePath), windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []func(context.Context) error{f.manager.StopOwned, f.manager.CleanupIfUnused} {
+		err := stop(context.Background())
+		if !errors.Is(err, errSharedServerCleanupIncomplete) || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Errorf("blocked read = %v, want incomplete with sharing violation", err)
+		}
+	}
+	_ = windows.CloseHandle(stateHandle)
+	if f.probes != 0 || f.terminated != 0 {
+		t.Fatal("unreadable state authorized a process operation")
+	}
+	if _, err := os.Stat(f.statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.StopOwned(context.Background()); err != nil {
+		t.Fatalf("cleanup after release: %v", err)
+	}
+	if f.terminated != 1 {
+		t.Fatalf("terminations = %d, want 1", f.terminated)
+	}
+}
+
 func TestStopOwnedReportsStateRemovalFailure(t *testing.T) {
 	f := newStopFixture(t)
 	stateHandle, err := windows.CreateFile(windows.StringToUTF16Ptr(f.statePath), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)

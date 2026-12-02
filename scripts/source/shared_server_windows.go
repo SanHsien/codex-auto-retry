@@ -34,6 +34,7 @@ var desktopRunningProbe = codexDesktopRunning
 var (
 	errSharedServerUnavailable       = errors.New("shared Codex app-server is unavailable")
 	errSharedServerCleanupIncomplete = errors.New("shared Codex app-server cleanup incomplete")
+	errSharedServerCleanupReadFailed = errors.New("cannot confirm shared Codex app-server cleanup record")
 	errSharedServerOwnershipUnknown  = errors.New("shared Codex app-server ownership could not be verified")
 	errSharedServerPortConflict      = errors.New("shared Codex app-server port is occupied")
 	errSharedServerPortReserved      = errors.New("shared Codex app-server port is reserved by Windows")

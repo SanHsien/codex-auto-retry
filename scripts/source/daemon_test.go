@@ -333,6 +333,47 @@ func TestDisabledSharedBackendCleanupBacksOffAfterFailure(t *testing.T) {
 	tickAt(189*time.Second, 6)
 }
 
+func TestIncompleteSharedBackendCleanupStopsAtRetryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"incomplete", errSharedServerCleanupIncomplete, "shared_app_server_cleanup_incomplete"},
+		{"unreadable", errors.Join(errSharedServerCleanupIncomplete, errSharedServerCleanupReadFailed), "shared_app_server_cleanup_read_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := isolatedConfig(t.TempDir())
+			config.SharedAppServerEnabled = false
+			runner := &cleanupRunner{fakeResumeRunner: successfulRunner(), cleanupErr: tc.err}
+			d := newTestDaemon(t, config, runner)
+			now := time.Now().UTC()
+			tickAt := func(offset time.Duration, wantCalls int, wantCode string) {
+				t.Helper()
+				if err := d.tick(context.Background(), now.Add(offset)); err != nil {
+					t.Fatal(err)
+				}
+				if runner.cleanupCalls != wantCalls {
+					t.Errorf("cleanup calls at +%v = %d, want %d", offset, runner.cleanupCalls, wantCalls)
+				}
+				status, err := os.ReadFile(filepath.Join(d.dataDir, "status.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(status), `"last_error": "`+wantCode+`"`) {
+					t.Errorf("status at +%v did not retain last_error %q", offset, wantCode)
+				}
+			}
+			tickAt(0, 1, tc.code)
+			tickAt(time.Second, 1, tc.code)
+			tickAt(2*time.Minute, 2, tc.code)
+			tickAt(3*time.Minute+time.Second, 2, tc.code)
+			tickAt(5*time.Minute, 3, tc.code+"_retry_limit")
+			tickAt(time.Hour, 3, tc.code+"_retry_limit")
+		})
+	}
+}
+
 func TestUrgentRequestStopsSharedBackendCleanup(t *testing.T) {
 	for _, name := range []string{"stop.signal", sharedRecoveryRequestFile} {
 		t.Run(name, func(t *testing.T) {

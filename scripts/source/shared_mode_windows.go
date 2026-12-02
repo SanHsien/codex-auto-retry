@@ -329,14 +329,6 @@ func cleanupSharedBackendWithoutConfig(ctx context.Context, dataDir string) erro
 	return manager.CleanupIfUnused(ctx)
 }
 
-func (m *sharedServerManager) shouldDeferStop() bool {
-	if m == nil {
-		return false
-	}
-	state, err := m.readState()
-	return err == nil && m.sharedServerStateOwnedForCleanup(state) && m.liveServerInUse(state)
-}
-
 // liveServerInUse keeps a running server while Desktop is open or another
 // program, such as a command-line client, is connected to it. If connections
 // cannot be read, assume the server is in use.
@@ -407,13 +399,20 @@ func (m *sharedServerManager) ownedEnvironmentBackupMatchesCurrent() bool {
 }
 
 // CleanupIfUnused restores the owned environment and stops the backend once
-// a live root is no longer in use. A missing adopted root still leaves its
-// descendants unverified, so StopOwned retains the record.
+// a live root is no longer in use.
 func (m *sharedServerManager) CleanupIfUnused(ctx context.Context) error {
-	if m == nil || !m.hasOwnedCleanupArtifacts() {
+	if m == nil {
 		return nil
 	}
-	if m.shouldDeferStop() {
+	state, stateErr := m.readCleanupState()
+	ownedState := stateErr == nil && m.sharedServerStateOwnedForCleanup(state)
+	if !ownedState && !m.ownedEnvironmentBackupMatchesCurrent() {
+		if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
+			return stateErr
+		}
+		return nil
+	}
+	if ownedState && m.liveServerInUse(state) {
 		return errSharedServerMigrationDeferred
 	}
 	_, environmentErr := restoreOwnedSharedEnvironment(m.dataDir, m.ownedLegacyEndpoints(ctx)...)
@@ -464,11 +463,25 @@ func (m *sharedServerManager) ValidateOwned(ctx context.Context) error {
 	return nil
 }
 
+func (m *sharedServerManager) readCleanupState() (sharedServerState, error) {
+	state, err := m.readState()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return state, fmt.Errorf("%w: %w: %w", errSharedServerCleanupIncomplete, errSharedServerCleanupReadFailed, err)
+	}
+	return state, err
+}
+
 func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 	sharedServerCleanupRecords.Lock()
 	defer sharedServerCleanupRecords.Unlock()
-	state, err := m.readState()
-	if err != nil || !m.sharedServerStateOwnedForCleanup(state) {
+	state, err := m.readCleanupState()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
 	key := m.cleanupRecordKey()
@@ -491,15 +504,16 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 			}
 		} else {
 			handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
-			if processGoneError(err) {
-				return fmt.Errorf("%w: adopted backend root is gone: %w", errSharedServerCleanupIncomplete, err)
-			}
-			if err != nil {
-				return fmt.Errorf("%w: %w: %w", errSharedServerCleanupIncomplete, errSharedServerOwnershipUnknown, err)
-			}
-			defer windows.CloseHandle(handle)
-			if err := m.stopOwnedProcess(ctx, handle, state); err != nil {
-				return err
+			// Without the job or a live verified root, a snapshot cannot
+			// establish descendant ownership from a stale parent PID.
+			if !processGoneError(err) {
+				if err != nil {
+					return fmt.Errorf("%w: %w", errSharedServerOwnershipUnknown, err)
+				}
+				defer windows.CloseHandle(handle)
+				if err := m.stopOwnedProcess(ctx, handle, state); err != nil {
+					return err
+				}
 			}
 		}
 		record.complete = true
@@ -521,13 +535,13 @@ func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windo
 		return errSharedServerOwnershipUnknown
 	}
 	if !running {
-		return fmt.Errorf("%w: adopted backend root has exited", errSharedServerCleanupIncomplete)
+		return nil
 	}
 	if m.serverHasPotentialUsers(state) {
 		return errSharedServerMigrationDeferred
 	}
 	if !stopOwnedOwnershipProbe(ctx, handle, state) {
-		return fmt.Errorf("%w: %w", errSharedServerCleanupIncomplete, errSharedServerOwnershipUnknown)
+		return errSharedServerOwnershipUnknown
 	}
 	if !executableMatchesNow(state) {
 		// Refresh the cached hash before later checks decide whether to try again.

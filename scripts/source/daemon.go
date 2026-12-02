@@ -46,6 +46,8 @@ type daemon struct {
 	sharedAppServerMemoryGuardTriggered bool
 	lastSharedAppServerMemoryCheck      time.Time
 	sharedCleanupRetryAt                time.Time
+	sharedCleanupAttempts               int
+	sharedCleanupReason                 string
 	savedState                          savedStateRecord
 	writeState                          func(string, any) error
 	writeStatusFile                     func(string, any) error
@@ -182,6 +184,8 @@ func (d *daemon) tick(ctx context.Context, now time.Time) error {
 	if sharedBackendEnabled {
 		// A new server should not have to wait because an old cleanup failed.
 		d.sharedCleanupRetryAt = time.Time{}
+		d.sharedCleanupAttempts = 0
+		d.sharedCleanupReason = ""
 	}
 	// Acknowledged turns normally finish through rollout events. If a previous
 	// process stopped after task_started, release the mutex while the optional
@@ -279,6 +283,7 @@ const sharedCleanupTimeout = 20 * time.Second
 
 // Keep a failed cleanup from running again on every scan.
 const sharedCleanupRetryDelay = 60 * time.Second
+const sharedCleanupMaxAttempts = 3
 
 const sharedCleanupPollInterval = 100 * time.Millisecond
 
@@ -288,7 +293,7 @@ func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context, now time.Tim
 		return
 	}
 	d.mu.Lock()
-	waiting := now.Before(d.sharedCleanupRetryAt)
+	waiting := now.Before(d.sharedCleanupRetryAt) || d.sharedCleanupAttempts >= sharedCleanupMaxAttempts
 	d.mu.Unlock()
 	if waiting {
 		return
@@ -298,15 +303,33 @@ func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context, now time.Tim
 	interrupted := d.cancelOnUrgentRequest(cleanupCtx, cancel)
 	err := cleaner.ReconcileSharedBackendCleanup(cleanupCtx)
 	cancel()
-	if <-interrupted || err == nil || errors.Is(err, errSharedServerMigrationDeferred) {
+	if <-interrupted {
 		return
 	}
 	d.mu.Lock()
-	d.sharedCleanupRetryAt = now.Add(time.Since(started) + sharedCleanupRetryDelay)
-	d.lastError = controllerFailureReason(DispatchResult{}, err)
+	if err == nil {
+		d.sharedCleanupAttempts = 0
+		d.sharedCleanupReason = ""
+	}
+	if err == nil || errors.Is(err, errSharedServerMigrationDeferred) {
+		d.mu.Unlock()
+		return
+	}
+	reason := controllerFailureReason(DispatchResult{}, err)
+	delay := sharedCleanupRetryDelay
+	if errors.Is(err, errSharedServerCleanupIncomplete) {
+		d.sharedCleanupAttempts++
+		delay *= time.Duration(d.sharedCleanupAttempts)
+		if d.sharedCleanupAttempts == sharedCleanupMaxAttempts {
+			reason += "_retry_limit"
+		}
+		d.sharedCleanupReason = reason
+	}
+	d.sharedCleanupRetryAt = now.Add(time.Since(started) + delay)
+	d.lastError = reason
 	d.mu.Unlock()
 	if d.logger != nil {
-		d.logger.Printf("shared app-server deferred cleanup failed category=%s", controllerFailureReason(DispatchResult{}, err))
+		d.logger.Printf("shared app-server deferred cleanup failed category=%s", reason)
 	}
 }
 
@@ -1136,6 +1159,10 @@ func (d *daemon) writeStatusLocked(running bool, rootCount int) error {
 	if !running {
 		capability = capabilityForControllerState("codex_not_running", false)
 	}
+	lastError := d.lastError
+	if lastError == "" {
+		lastError = d.sharedCleanupReason
+	}
 	status := StatusSnapshot{
 		BuildSourceHash:                     buildSourceHash,
 		DesktopLaunchMode:                   "process_scoped",
@@ -1156,7 +1183,7 @@ func (d *daemon) writeStatusLocked(running bool, rootCount int) error {
 		SharedAppServerEnabled:              d.config.SharedAppServerEnabled,
 		SharedAppServerRequested:            d.config.SharedAppServerRequested,
 		ControllerState:                     d.controllerState,
-		LastError:                           d.lastError,
+		LastError:                           lastError,
 		MemoryUsageMB:                       memoryBytesToMB(d.memoryUsageBytes),
 		MemoryLimitMB:                       d.config.MemoryLimitMB,
 		MemoryGuardTriggered:                d.memoryGuardTriggered,
