@@ -150,8 +150,8 @@ func TestSwitchAccountSessionRPCImmediate(t *testing.T) {
 		t.Fatalf("unexpected switch result: %+v", got)
 	}
 	for _, workspace := range got.Sessions[0].Workspaces {
-		if workspace.Identifier != workspace.AccountID {
-			t.Error("switch result lost the full ID for colliding suffixes")
+		if workspace.Identifier == workspace.AccountID {
+			t.Error("switch result disclosed the full ID for colliding suffixes")
 		}
 	}
 }
@@ -184,12 +184,15 @@ func TestSwitchAccountSessionRPCBrowserLoginRequired(t *testing.T) {
 }
 
 func TestFormatWorkspaceLabelAndSafeURL(t *testing.T) {
-	choice := accountWorkspaceChoice{AccountID: "acct-22", Kind: "workspace", Name: "A&B", Email: "a@example.com"}
+	choice := accountWorkspaceChoice{AccountID: "acct-22", Identifier: "工作區 / Workspace 1", Kind: "workspace", Name: "A&B", Email: "a@example.com"}
 	label := formatWorkspaceLabel(choice)
-	for _, want := range []string{"a@example.com", "A&&B", "workspace", "acct-22"} {
+	for _, want := range []string{"a@example.com", "A&&B", "workspace", "Workspace 1"} {
 		if !strings.Contains(label, want) {
 			t.Errorf("tray label missing %q", want)
 		}
+	}
+	if strings.Contains(label, choice.AccountID) {
+		t.Fatal("tray label exposed short account ID")
 	}
 	if isSafeExternalAuthURL("javascript:alert(1)") || isSafeExternalAuthURL("http://127.0.0.1/x") {
 		t.Fatal("unsafe auth URL was accepted")

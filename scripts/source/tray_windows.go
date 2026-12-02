@@ -26,7 +26,6 @@ var settingsPowerShell string
 
 const (
 	wmDestroy          = 0x0002
-	wmCommand          = 0x0111
 	wmTimer            = 0x0113
 	wmClose            = 0x0010
 	wmNull             = 0x0000
@@ -51,6 +50,7 @@ const (
 	mfSeparator    = 0x0800
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
+	tpmNoNotify    = 0x0080
 
 	menuOpenSettings       = 1001
 	menuTogglePause        = 1002
@@ -59,6 +59,7 @@ const (
 	menuOpenDataDir        = 1005
 	menuOpenLogFile        = 1006
 	menuAccountSwitchBase  = 2000
+	menuLastAccountSwitch  = 1999
 	menuAccountSwitchMax   = 20
 	trayTimerID            = 1
 )
@@ -246,9 +247,6 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		case wmRButtonUp:
 			app.showMenu()
 		}
-		return 0
-	case wmCommand:
-		app.handleCommand(uint16(wParam & 0xffff))
 		return 0
 	case wmClose:
 		procDestroyWindow.Call(hwnd)
@@ -523,6 +521,7 @@ func (a *trayApp) showMenu() {
 	entries, state := a.accounts.menu()
 	accountMenu, _, _ := procCreatePopupMenu.Call()
 	if accountMenu != 0 {
+		appendTrayMenu(accountMenu, mfString, menuLastAccountSwitch, L("??????", "Last switch outcome"))
 		if state != "ready" {
 			appendTrayMenu(accountMenu, mfGrayed, 0, state)
 		}
@@ -550,7 +549,7 @@ func (a *trayApp) showMenu() {
 	var point trayPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&point)))
 	procSetForegroundWindow.Call(a.hwnd)
-	command, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmReturnCmd, uintptr(point.X), uintptr(point.Y), 0, a.hwnd, 0)
+	command, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmReturnCmd|tpmNoNotify, uintptr(point.X), uintptr(point.Y), 0, a.hwnd, 0)
 	if command != 0 {
 		a.handleCommand(uint16(command))
 	}
@@ -581,6 +580,14 @@ func (a *trayApp) handleCommand(command uint16) {
 			_, _ = a.service.setPaused(!snapshot.Paused, time.Now().UTC())
 		}
 		a.refresh()
+	case menuLastAccountSwitch:
+		status := a.service.readAccountSwitchStatus()
+		language := uiLanguage(a.dataDir)
+		message := status.label(language)
+		if status.UpdatedAt != nil {
+			message += " (" + status.UpdatedAt.Local().Format(time.DateTime) + ")"
+		}
+		a.notify(text(language, "??????", "Last switch outcome"), message)
 	case menuExit:
 		a.cancel()
 		procPostMessage.Call(a.hwnd, wmClose, 0, 0)

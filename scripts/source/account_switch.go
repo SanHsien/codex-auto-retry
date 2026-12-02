@@ -31,11 +31,11 @@ func defaultAccountSwitchHooks(dataDir string) accountSwitchHooks {
 			}
 			return func(conn net.Conn) error {
 				current, err := manager.readState()
-				if err != nil || current != state || !nativeAccountProcessOwned(ctx, state) ||
+				if err != nil || current != state || !nativeAccountProcessOwned(context.WithoutCancel(ctx), state) ||
 					!accountOwnsListener(state) || !accountConnectionOwned(state, conn) {
 					return errSharedServerOwnershipUnknown
 				}
-				return ctx.Err()
+				return nil
 			}, nil
 		},
 		confirm: confirmAccountSwitch,
@@ -43,9 +43,8 @@ func defaultAccountSwitchHooks(dataDir string) accountSwitchHooks {
 	}
 }
 
-// Tray events are direct user actions. MCP has no caller-controlled bypass.
 func (m *managementService) switchAccountSessionFromTray(ctx context.Context, sid, aid string) (AccountSessionSwitchResult, error) {
-	return m.runAccountSwitch(ctx, sid, aid, false)
+	return m.switchAccountSession(ctx, sid, aid)
 }
 
 func (m *managementService) accountRetriesIdle() error {
@@ -79,7 +78,7 @@ func (m *managementService) accountRetriesIdle() error {
 	return nil
 }
 
-func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid string, confirm bool) (AccountSessionSwitchResult, error) {
+func (m *managementService) runAccountSwitch(ctx context.Context, matches func(accountWorkspaceChoice) bool) (AccountSessionSwitchResult, error) {
 	fail := func(zh, en string) (AccountSessionSwitchResult, error) {
 		return AccountSessionSwitchResult{}, accountSwitchError(zh, en)
 	}
@@ -94,18 +93,18 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	defer func() { _ = lock.Close() }()
 	var cooldownArmed, keepCooldown bool
 	cooldownPath := filepath.Join(m.dataDir, "account-dialog-cooldown.json")
-	if confirm {
-		if err := m.checkAccountDialogCooldown(time.Now()); err != nil {
-			return AccountSessionSwitchResult{}, err
-		}
-		defer func() {
+	if err := m.checkAccountDialogCooldown(time.Now()); err != nil {
+		return AccountSessionSwitchResult{}, err
+	}
+	defer func() {
+		if cooldownArmed {
 			if keepCooldown || ctx.Err() != nil {
 				_ = writeJSONAtomic(cooldownPath, time.Now().UTC())
-			} else if cooldownArmed {
+			} else {
 				_ = os.Remove(cooldownPath)
 			}
-		}()
-	}
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return fail("切換已取消", "Switch cancelled")
 	}
@@ -116,13 +115,30 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	if err != nil {
 		return fail("無法讀取設定，未切換", "Cannot read configuration; not switched")
 	}
-	list, err := m.listAccountSessions(ctx, true)
+	if !before.SharedAppServerEnabled {
+		return fail("???????????", "Shared backend disabled; not switched")
+	}
+	endpoint, err := sharedAppServerEndpoint(before.SharedAppServerPort)
+	if err != nil {
+		return fail("?????????????", "Invalid shared backend port; not switched")
+	}
+	listCtx, stopList := context.WithTimeout(ctx, accountListTimeout)
+	approvedBackend, err := m.accountHooks.owned(listCtx, before, false)
+	if err != nil {
+		stopList()
+		return fail("??????????????", "Cannot verify shared backend ownership; not switched")
+	}
+	list, err := listAccountSessionsRPC(listCtx, endpoint, true, approvedBackend)
+	stopList()
+	if err == nil {
+		list, err = prepareAccountTargets(list)
+	}
 	if err != nil || !list.Available {
 		return fail("共用後端未啟用或身分無法驗證，未切換", "Shared backend disabled or ownership unverified; not switched")
 	}
 	var target *accountWorkspaceChoice
 	for _, choice := range flattenAccountWorkspaceChoices(list) {
-		if choice.SessionID == sid && choice.AccountID == aid {
+		if matches(choice) {
 			c := choice
 			target = &c
 			break
@@ -134,22 +150,20 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	if target.Active {
 		return AccountSessionSwitchResult{AlreadyActive: true, Notice: "指定帳號與工作區已啟用 / The requested account and workspace are already active"}, nil
 	}
-	if confirm {
-		if err := writeJSONAtomic(cooldownPath, time.Now().UTC()); err != nil {
-			return fail("無法儲存確認冷卻狀態，未切換", "Cannot save confirmation cooldown; not switched")
-		}
-		cooldownArmed = true
-		keepCooldown = true
-		label := accountTargetLabel(*target)
-		dialogCtx, cancel := context.WithTimeout(ctx, accountSwitchConfirmationTimeout)
-		approved, dialogErr := m.accountHooks.confirm(dialogCtx, label)
-		valid := dialogErr == nil && approved && dialogCtx.Err() == nil
-		cancel()
-		if !valid {
-			return fail("未獲 Windows 確認，未切換", "Windows confirmation not granted; not switched")
-		}
-		keepCooldown = false
+	if err := writeJSONAtomic(cooldownPath, time.Now().UTC()); err != nil {
+		return fail("無法儲存確認冷卻狀態，未切換", "Cannot save confirmation cooldown; not switched")
 	}
+	cooldownArmed = true
+	keepCooldown = true
+	label := accountTargetLabel(*target)
+	dialogCtx, cancelDialog := context.WithTimeout(ctx, accountSwitchConfirmationTimeout)
+	approved, dialogErr := m.accountHooks.confirm(dialogCtx, label)
+	valid := dialogErr == nil && approved && dialogCtx.Err() == nil
+	cancelDialog()
+	if !valid {
+		return fail("未獲 Windows 確認，未切換", "Windows confirmation not granted; not switched")
+	}
+	keepCooldown = false
 	if ctx.Err() != nil {
 		return fail("切換已取消，未切換", "Switch cancelled; not switched")
 	}
@@ -159,28 +173,59 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	if err != nil || !cfg.SharedAppServerEnabled || cfg.SharedAppServerPort != before.SharedAppServerPort {
 		return fail("共用後端已停用或設定已變更，未切換", "Shared backend disabled or configuration changed; not switched")
 	}
-	if err := m.accountRetriesIdle(); err != nil {
-		return AccountSessionSwitchResult{}, err
-	}
-	endpoint, err := sharedAppServerEndpoint(cfg.SharedAppServerPort)
-	if err != nil {
-		return fail("共用後端埠無效，未切換", "Invalid shared backend port; not switched")
-	}
 	callCtx, cancel := context.WithTimeout(ctx, accountListTimeout)
 	defer cancel()
-	verify, err := m.accountHooks.owned(callCtx, cfg, true)
+	freshBackend, err := m.accountHooks.owned(callCtx, cfg, true)
 	if err != nil {
-		return fail("無法重新驗證共用後端身分，未切換", "Cannot revalidate shared backend ownership; not switched")
+		return fail("??????????????", "Cannot revalidate shared backend ownership; not switched")
 	}
-	if callCtx.Err() != nil {
-		return fail("切換已取消，未切換", "Switch cancelled; not switched")
+	verify := func(conn net.Conn) error {
+		for _, verify := range []func(net.Conn) error{approvedBackend, freshBackend} {
+			if verify != nil {
+				if err := verify(conn); err != nil {
+					return err
+				}
+			}
+		}
+		return callCtx.Err()
 	}
-	// Hashing / process inspection can take time; minimize the remaining
-	// scheduler race by reading retries once more immediately before dialing.
+
+	retryLock, err := acquireAccountRetryLock(m.dataDir, true)
+	if err != nil {
+		return fail("?????????????", "Retry or command activity in progress; not switched")
+	}
+	defer retryLock.Close()
 	if err := m.accountRetriesIdle(); err != nil {
 		return AccountSessionSwitchResult{}, err
 	}
-	result, err := switchAccountSessionRPC(ctx, endpoint, sid, aid, accountSwitchRPCOptions{open: m.accountHooks.open, verify: verify, prepare: callCtx})
+	recorded := false
+	result, err := switchAccountSessionRPC(ctx, endpoint, target.SessionID, target.AccountID, accountSwitchRPCOptions{
+		open: m.accountHooks.open, verify: verify, prepare: callCtx,
+		check: func(client *appServerRPCClient) error {
+			return checkApprovedAccountTarget(callCtx, client, *target)
+		},
+		record: func() error {
+			err := m.saveAccountSwitchStatus("unknown")
+			recorded = err == nil
+			return err
+		},
+	})
+	if recorded {
+		outcome := "unknown"
+		switch {
+		case errors.Is(err, errAccountSwitchNotSent):
+			outcome = "not_sent"
+		case errors.Is(err, errAccountLoginCancelled):
+			outcome = "login_cancelled"
+		case err == nil && result.LoginRequired:
+			outcome = "login_required"
+		case err == nil && result.Switched:
+			outcome = "switched"
+		}
+		if saveErr := m.saveAccountSwitchStatus(outcome); saveErr != nil {
+			return fail("??????????? Codex ??", "Could not save switch outcome; check in Codex")
+		}
+	}
 	if err != nil {
 		keepCooldown = errors.Is(err, errAccountSwitchUnconfirmed)
 		return AccountSessionSwitchResult{}, err
@@ -215,4 +260,58 @@ func (m *managementService) checkAccountDialogCooldown(now time.Time) error {
 		return accountSwitchError("確認已取消，請等候 60 秒後重試", "Confirmation cancelled; wait 60 seconds before retrying")
 	}
 	return nil
+}
+
+// Check the same target and label on the socket that will send the switch.
+func checkApprovedAccountTarget(ctx context.Context, client *appServerRPCClient, target accountWorkspaceChoice) error {
+	var raw rawAccountSessionListResponse
+	if err := client.Call(ctx, "accountSession/list", map[string]any{"refreshWorkspaceMetadata": false}, &raw); err != nil {
+		return errAccountSwitchNotSent
+	}
+	list, err := prepareAccountTargets(decodeAccountSessionList(raw))
+	if err != nil {
+		return errAccountSwitchNotSent
+	}
+	for _, choice := range flattenAccountWorkspaceChoices(list) {
+		if choice == target {
+			return requireIdleAccountBackend(ctx, client)
+		}
+	}
+	return accountSwitchError("?????????????", "Approved target changed; not switched")
+}
+
+func requireIdleAccountBackend(ctx context.Context, client *appServerRPCClient) error {
+	unverified := accountSwitchError("???? Codex ?????????????", "Cannot verify Codex has no active turns; not switched")
+	params := map[string]any{"limit": 100}
+	seen := map[string]bool{}
+	for {
+		var page struct {
+			Data       []string `json:"data"`
+			NextCursor string   `json:"nextCursor"`
+		}
+		if err := client.Call(ctx, "thread/loaded/list", params, &page); err != nil || page.Data == nil {
+			return unverified
+		}
+		for _, id := range page.Data {
+			thread, err := readAppThread(ctx, client, id)
+			if err != nil || id == "" || thread.Thread == nil || thread.Thread.ID != id {
+				return unverified
+			}
+			switch thread.Thread.Status.Type {
+			case "active":
+				return accountSwitchError("Codex ??????????", "A Codex turn is active; not switched")
+			case "idle", "systemError", "notLoaded":
+			default:
+				return unverified
+			}
+		}
+		if page.NextCursor == "" {
+			return nil
+		}
+		if seen[page.NextCursor] {
+			return unverified
+		}
+		seen[page.NextCursor] = true
+		params["cursor"] = page.NextCursor
+	}
 }

@@ -62,6 +62,9 @@ func isolatedAccountService(t *testing.T) (*managementService, *accountRPCCalls)
 		if method == "accountSession/switch" {
 			calls.Add(1)
 		}
+		if method == "thread/loaded/list" {
+			return map[string]any{"data": []string{}}, nil
+		}
 		if method == "accountSession/list" {
 			calls.lists.Add(1)
 			return inactiveAccountFixture(), nil
@@ -120,7 +123,7 @@ func TestMCPSwitchAlwaysConfirms(t *testing.T) {
 				return
 			}
 			session := accountMCPSession(t, m)
-			args := map[string]any{"session_id": "user-1", "account_id": "acct-biz"}
+			args := accountTestTarget(t, session)
 			if name == "no_bypass" {
 				args["confirmed"] = true
 				args["skip_confirmation"] = true
@@ -158,6 +161,23 @@ func accountMCPSession(t *testing.T, m *managementService, options ...*mcp.Serve
 	return client
 }
 
+func accountTestTarget(t *testing.T, client *mcp.ClientSession) map[string]any {
+	t.Helper()
+	res, err := client.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_account_sessions", Arguments: map[string]any{}})
+	if err != nil || res.IsError {
+		t.Fatalf("could not list test accounts: %v", err)
+	}
+	data, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list mcpAccountListResult
+	if err := json.Unmarshal(data, &list); err != nil || len(list.Sessions) != 1 || len(list.Sessions[0].Workspaces) != 1 {
+		t.Fatalf("unexpected account list: %s (%v)", data, err)
+	}
+	return map[string]any{"target": list.Sessions[0].Workspaces[0].Target}
+}
+
 func TestAccountMCPMetadataAndPrivacy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -193,7 +213,7 @@ func TestAccountMCPMetadataAndPrivacy(t *testing.T) {
 	for _, name := range []string{"list_account_sessions", "switch_account_session"} {
 		args := map[string]any{}
 		if name == "switch_account_session" {
-			args = map[string]any{"session_id": "user-1", "account_id": "acct-biz"}
+			args = accountTestTarget(t, session)
 		}
 		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 		if err != nil {
@@ -203,7 +223,7 @@ func TestAccountMCPMetadataAndPrivacy(t *testing.T) {
 			t.Fatal("account tool unexpectedly rejected")
 		}
 		raw, _ := json.Marshal(result)
-		for _, secret := range []string{"owner@example.com", "Secret Person", "Trusted", "auth_url", "login_id"} {
+		for _, secret := range []string{"owner@example.com", "Secret Person", "Trusted", "user-1", "acct-biz", "auth_url", "login_id"} {
 			if strings.Contains(string(raw), secret) {
 				t.Fatalf("MCP leaked %s", secret)
 			}
@@ -289,8 +309,8 @@ func TestSwitchServiceGuards(t *testing.T) {
 				_, err = m.switchAccountSession(context.Background(), sid, aid)
 			}
 			if name == "tray_success" {
-				if err != nil || calls.Load() != 1 || dialogs != 0 {
-					t.Fatal("tray did not use direct action")
+				if err != nil || calls.Load() != 1 || dialogs != 1 {
+					t.Fatal("tray did not use native confirmation")
 				}
 				return
 			}
@@ -388,16 +408,19 @@ func TestSwitchConfirmationUsesReadableFallbacks(t *testing.T) {
 			calls.Add(1)
 			return fixture, nil
 		}
+		if method == "thread/loaded/list" {
+			return map[string]any{"data": []string{}}, nil
+		}
 		return inactiveFixture, nil
 	})
 	cfg, _ := loadOrCreateConfig(m.configPath)
 	cfg.SharedAppServerPort, _ = strconv.Atoi(strings.TrimPrefix(endpoint, "ws://127.0.0.1:"))
 	_ = writeJSONAtomic(m.configPath, cfg)
 	m.accountHooks.confirm = func(_ context.Context, label string) (bool, error) {
-		return strings.Contains(label, "user-1") && strings.Contains(label, "acct-biz"), nil
+		return strings.Contains(label, "Unnamed") && strings.Contains(label, "Workspace 1") && !strings.Contains(label, "user-1") && !strings.Contains(label, "acct-biz"), nil
 	}
 	if _, err := m.switchAccountSession(context.Background(), "user-1", "acct-biz"); err != nil || calls.Load() != 1 {
-		t.Fatalf("unreadable identity did not fall back to trusted IDs: %v", err)
+		t.Fatalf("unreadable identity did not fall back to neutral labels: %v", err)
 	}
 }
 
@@ -541,6 +564,9 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 				if method == "accountSession/list" {
 					return inactiveAccountFixture(), nil
 				}
+				if method == "thread/loaded/list" {
+					return map[string]any{"data": []string{}}, nil
+				}
 				return map[string]any{"loginId": "private-login", "authUrl": target}, nil
 			})
 			cfg, _ := loadOrCreateConfig(m.configPath)
@@ -563,7 +589,7 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 			session := accountMCPSession(t, m, &mcp.ServerOptions{Logger: logger})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "switch_account_session", Arguments: map[string]any{"session_id": "user-1", "account_id": "acct-biz"}})
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "switch_account_session", Arguments: accountTestTarget(t, session)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -666,8 +692,9 @@ func TestMCPDisconnectRejectsLateApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	args := accountTestTarget(t, client)
 	go func() {
-		_, _ = client.CallTool(ctx, &mcp.CallToolParams{Name: "switch_account_session", Arguments: map[string]any{"session_id": "user-1", "account_id": "acct-biz"}})
+		_, _ = client.CallTool(ctx, &mcp.CallToolParams{Name: "switch_account_session", Arguments: args})
 	}()
 	select {
 	case <-entered:

@@ -665,5 +665,7 @@ func (m *managementService) listAccountSessions(ctx context.Context, refresh boo
 }
 
 func (m *managementService) switchAccountSession(ctx context.Context, sessionID, accountID string) (AccountSessionSwitchResult, error) {
-	return m.runAccountSwitch(ctx, sessionID, accountID, true)
+	return m.runAccountSwitch(ctx, func(choice accountWorkspaceChoice) bool {
+		return choice.SessionID == sessionID && choice.AccountID == accountID
+	})
 }

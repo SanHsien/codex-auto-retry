@@ -233,7 +233,25 @@ func nativeAccountProcessOwned(ctx context.Context, state sharedServerState) boo
 	}
 	return ctx.Err() == nil &&
 		strings.EqualFold(filepath.Clean(windows.UTF16ToString(path[:size])), filepath.Clean(state.Executable)) &&
-		processCreationTimeMatches(state.StartedAt, time.Unix(0, created.Nanoseconds()).UTC().Format(time.RFC3339Nano))
+		state.ProcessCreationTime != 0 && state.ProcessCreationTime == accountFiletime(created)
+}
+
+// Only call this while retaining the os.Process handle returned by Start.
+func startedAccountProcessCreationTime(pid int) (uint64, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(h)
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
+		return 0, err
+	}
+	return accountFiletime(created), nil
+}
+
+func accountFiletime(value windows.Filetime) uint64 {
+	return uint64(value.HighDateTime)<<32 | uint64(value.LowDateTime)
 }
 
 func accountAppServerArguments(args []string, endpoint string) bool {

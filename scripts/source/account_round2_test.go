@@ -51,7 +51,11 @@ func accountOwnedChild(t *testing.T, args ...string) sharedServerState {
 		_ = cmd.Process.Kill()
 		t.Fatal("child timeout")
 	}
-	return sharedServerState{PID: cmd.Process.Pid, Executable: exe, StartedAt: started, Endpoint: "ws://127.0.0.1:19234"}
+	created, err := startedAccountProcessCreationTime(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sharedServerState{PID: cmd.Process.Pid, Executable: exe, StartedAt: started, ProcessCreationTime: created, Endpoint: "ws://127.0.0.1:19234"}
 }
 
 func TestAccountNativeOwnershipChild(t *testing.T) {
@@ -76,11 +80,11 @@ func TestAccountNativeOwnershipChild(t *testing.T) {
 			if elapsed > 300*time.Millisecond {
 				t.Errorf("ownership too slow: %s", elapsed)
 			}
-			state.StartedAt = state.StartedAt.Add(-time.Hour)
+			state.ProcessCreationTime -= uint64(time.Hour / (100 * time.Nanosecond))
 			if accountProcessOwned(context.Background(), &sharedServerManager{}, state) {
 				t.Error("accepted old PID identity")
 			}
-			state.StartedAt = time.Now()
+			state.ProcessCreationTime, _ = startedAccountProcessCreationTime(state.PID)
 			state.Executable = filepath.Join(t.TempDir(), "other.exe")
 			if accountProcessOwned(context.Background(), &sharedServerManager{}, state) {
 				t.Error("accepted other image")
@@ -241,6 +245,9 @@ func TestSwitchAbandonedLoginCancellation(t *testing.T) {
 			}) {
 				if method == "accountSession/list" {
 					return inactiveAccountFixture(), nil
+				}
+				if method == "thread/loaded/list" {
+					return map[string]any{"data": []string{}}, nil
 				}
 				if method == "account/login/cancel" {
 					cancels.Add(1)
@@ -439,8 +446,8 @@ func TestMCPAccountDialogCooldownPersistsAndRecovers(t *testing.T) {
 	if _, err := other.switchAccountSession(ctx, "user-1", "acct-biz"); err == nil || dialogs != 1 {
 		t.Fatal("new service bypassed cooldown")
 	}
-	if _, err := other.switchAccountSessionFromTray(ctx, "user-1", "acct-biz"); err != nil || calls.Load() != 1 {
-		t.Fatal("cooldown blocked tray")
+	if _, err := other.switchAccountSessionFromTray(ctx, "user-1", "acct-biz"); err == nil || calls.Load() != 0 || dialogs != 1 {
+		t.Fatal("tray bypassed shared confirmation cooldown")
 	}
 	path := filepath.Join(m.dataDir, "account-dialog-cooldown.json")
 	for _, content := range []string{"garbage", `"2999-01-01T00:00:00Z"`} {
@@ -488,7 +495,7 @@ func TestSwitchTargetSuffixCollisionsAndInvalidIDs(t *testing.T) {
 	second := AccountWorkspace{AccountID: "second-123456789012", Name: "Same", Kind: "workspace"}
 	result := AccountSessionListResult{Sessions: []AccountSession{{SessionID: "session", Workspaces: []AccountWorkspace{first, second}}}}
 	ready, err := prepareAccountTargets(result)
-	if err != nil || ready.Sessions[0].Workspaces[0].Identifier != first.AccountID || ready.Sessions[0].Workspaces[1].Identifier != second.AccountID {
+	if err != nil || ready.Sessions[0].Workspaces[0].Identifier == first.AccountID || ready.Sessions[0].Workspaces[1].Identifier == second.AccountID || ready.Sessions[0].Workspaces[0].Identifier == ready.Sessions[0].Workspaces[1].Identifier {
 		t.Fatal("duplicate suffix did not show full IDs")
 	}
 	for _, id := range []string{" first-123456789012", "first-123456789012\u3164", first.AccountID} {
@@ -537,7 +544,7 @@ func TestAccountConnectionHookRefusalSendsNoRPC(t *testing.T) {
 }
 
 func TestMaskedAccountKindsUseOnlyTrustedValues(t *testing.T) {
-	masked := maskAccountSessions([]AccountSession{{Workspaces: []AccountWorkspace{{Kind: "personal"}, {Kind: "workspace"}, {Kind: "workspace "}, {Kind: "other"}}}})
+	masked := publicAccountList([]byte("test"), AccountSessionListResult{Sessions: []AccountSession{{Workspaces: []AccountWorkspace{{Kind: "personal"}, {Kind: "workspace"}, {Kind: "workspace "}, {Kind: "other"}}}}}).Sessions
 	for i, want := range []string{"personal", "workspace", "", ""} {
 		if got := masked[0].Workspaces[i].Kind; got != want {
 			t.Errorf("kind %d = %q", i, got)

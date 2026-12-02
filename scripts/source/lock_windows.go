@@ -4,7 +4,11 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 type instanceLock struct {
@@ -38,4 +42,25 @@ func (l *instanceLock) Close() error {
 	err := syscall.CloseHandle(l.handle)
 	l.handle = 0
 	return err
+}
+
+// Retry tick, queue writers and senders can coexist. An account switch excludes
+// all of them across processes until its RPC result has been recorded.
+const errAccountRetryLockBusy = windows.ERROR_LOCK_VIOLATION
+
+func acquireAccountRetryLock(dataDir string, exclusive bool) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(dataDir, "account-retry.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	var at windows.Overlapped
+	if err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &at); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
 }

@@ -13,7 +13,7 @@ import (
 )
 
 type AccountWorkspace struct {
-	Identifier string `json:"identifier,omitempty" jsonschema:"unique account ID suffix, or full ID for a suffix collision"`
+	Identifier string `json:"identifier,omitempty" jsonschema:"truncated workspace suffix or a local ordinal"`
 	AccountID  string `json:"account_id" jsonschema:"OpenAI account or workspace identifier"`
 	Name       string `json:"name,omitempty" jsonschema:"workspace display name when provided by Codex"`
 	Kind       string `json:"kind,omitempty" jsonschema:"account kind such as personal or workspace"`
@@ -144,6 +144,8 @@ func listAccountSessionsRPC(ctx context.Context, endpoint string, refresh bool, 
 
 type accountSwitchRPCOptions struct {
 	prepare context.Context
+	check   func(*appServerRPCClient) error
+	record  func() error
 	open    func(string) error
 	verify  func(net.Conn) error
 }
@@ -162,9 +164,13 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 	defer prepCancel()
 	var verify func(net.Conn) error
 	var open func(string) error
+	var check func(*appServerRPCClient) error
+	var record func() error
 	if len(options) > 0 {
 		verify = options[0].verify
 		open = options[0].open
+		check = options[0].check
+		record = options[0].record
 		if options[0].prepare != nil {
 			prepCtx = options[0].prepare
 		}
@@ -174,6 +180,12 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 		return AccountSessionSwitchResult{}, errAccountSwitchNotSent
 	}
 	defer func() { _ = client.Close() }()
+
+	if check != nil {
+		if err := check(client); err != nil {
+			return AccountSessionSwitchResult{}, err
+		}
+	}
 
 	var rawBytes json.RawMessage
 	params := map[string]any{
@@ -187,6 +199,16 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 	defer cancel()
 	started := false
 	if err := client.callWithLimit(rpcCtx, "accountSession/switch", params, &rawBytes, accountSwitchRPCTimeout, func() error {
+		if record != nil {
+			if err := record(); err != nil {
+				return err
+			}
+		}
+		if verify != nil {
+			if err := verify(client.connection.UnderlyingConn()); err != nil {
+				return err
+			}
+		}
 		if err := prepCtx.Err(); err != nil {
 			return err
 		}
@@ -254,8 +276,8 @@ func flattenAccountWorkspaceChoices(result AccountSessionListResult) []accountWo
 	for _, s := range result.Sessions {
 		for _, ws := range s.Workspaces {
 			identifier := accountIDSuffix(ws.AccountID)
-			if suffixes[identifier] > 1 {
-				identifier = ws.AccountID
+			if identifier == "" || suffixes[identifier] > 1 {
+				identifier = fmt.Sprintf("??? / Workspace %d", len(choices)+1)
 			}
 			choices = append(choices, accountWorkspaceChoice{
 				Identifier:  identifier,
@@ -276,7 +298,7 @@ func accountIDSuffix(id string) string {
 	if len(id) > 12 {
 		return id[len(id)-12:]
 	}
-	return id
+	return ""
 }
 func accountTrustedKind(kind string) string {
 	if kind == "personal" || kind == "workspace" {
@@ -285,12 +307,12 @@ func accountTrustedKind(kind string) string {
 	return "unknown"
 }
 func accountIdentity(choice accountWorkspaceChoice) string {
-	for _, v := range []string{choice.Email, choice.DisplayName, choice.SessionID} {
+	for _, v := range []string{choice.Email, choice.DisplayName} {
 		if v = safeAccountLabel(v); v != "" {
 			return v
 		}
 	}
-	return ""
+	return "??? / Unnamed"
 }
 func accountTargetLabel(choice accountWorkspaceChoice) string {
 	id := choice.Identifier
@@ -299,7 +321,7 @@ func accountTargetLabel(choice accountWorkspaceChoice) string {
 	}
 	name := safeAccountLabel(choice.Name)
 	if name == "" {
-		name = safeAccountLabel(choice.AccountID)
+		name = "??? / Unnamed"
 	}
 	return fmt.Sprintf("帳號 / Account: \"%s\"\n工作區 / Workspace: \"%s\"\n類型 / Type: %s\nID: %s", accountIdentity(choice), name, accountTrustedKind(choice.Kind), id)
 }
@@ -320,7 +342,7 @@ func validAccountID(id string) bool {
 func prepareAccountTargets(result AccountSessionListResult) (AccountSessionListResult, error) {
 	labels := map[string]bool{}
 	pairs := map[[2]string]bool{}
-	identifiers := map[string]string{}
+	identifiers := map[[2]string]string{}
 	for _, c := range flattenAccountWorkspaceChoices(result) {
 		if !validAccountID(c.SessionID) || !validAccountID(c.AccountID) {
 			return AccountSessionListResult{}, accountSwitchError("目標 ID 無效，未切換", "Invalid target ID; not switched")
@@ -330,12 +352,12 @@ func prepareAccountTargets(result AccountSessionListResult) (AccountSessionListR
 		if labels[label] || pairs[pair] {
 			return AccountSessionListResult{}, accountSwitchError("目標無法區分，未切換", "Targets are indistinguishable; not switched")
 		}
-		labels[label], pairs[pair], identifiers[c.AccountID] = true, true, c.Identifier
+		labels[label], pairs[pair], identifiers[pair] = true, true, c.Identifier
 	}
 	for i := range result.Sessions {
 		for j := range result.Sessions[i].Workspaces {
 			ws := &result.Sessions[i].Workspaces[j]
-			ws.Identifier = identifiers[ws.AccountID]
+			ws.Identifier = identifiers[[2]string{result.Sessions[i].SessionID, ws.AccountID}]
 		}
 	}
 	return result, nil
@@ -391,23 +413,13 @@ func safeAccountLabel(value string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// Visibility is advisory; every MCP result is safe even for a noncompliant host.
-// Workspace names can contain emails too, so expose neutral ordinal labels.
-func maskAccountSessions(sessions []AccountSession) []AccountSession {
-	masked := make([]AccountSession, len(sessions))
-	for i, session := range sessions {
-		session.Email = "***@***"
-		session.DisplayName = fmt.Sprintf("帳號 / Account %d", i+1)
-		session.Workspaces = append([]AccountWorkspace(nil), session.Workspaces...)
-		for j := range session.Workspaces {
-			session.Workspaces[j].Name = fmt.Sprintf("工作區 / Workspace %d", j+1)
-			if session.Workspaces[j].Kind != "personal" && session.Workspaces[j].Kind != "workspace" {
-				session.Workspaces[j].Kind = ""
-			}
-		}
-		masked[i] = session
+func publicAccountKind(kind string) string {
+	switch kind {
+	case "personal", "workspace":
+		return kind
+	default:
+		return ""
 	}
-	return masked
 }
 
 func derefString(value *string) string {
@@ -419,6 +431,8 @@ func derefString(value *string) string {
 
 // Official CancelLoginAccountParams uses camelCase loginId; status is canceled
 // or notFound. Never include server errors, IDs or URLs in the returned error.
+var errAccountLoginCancelled = accountSwitchError("???????? Codex ??", "Login cancelled; check in Codex")
+
 func cancelAbandonedAccountLogin(client *appServerRPCClient, loginID string) error {
 	if loginID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), accountLoginCancelTimeout)

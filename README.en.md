@@ -191,11 +191,11 @@ Built with vanilla TypeScript and embedded into the Go MCP binary via Go `embed`
 
 ### Account and workspace switching
 
-Enable shared backend mode and select a target from the tray submenu or embedded panel. The tray loads in the background. The panel shows masked names, ordinal labels and ID suffixes. Panel switches require a bilingual Windows confirmation with Cancel as the default and a 30-second deadline. Tray clicks are direct actions.
+Enable shared backend mode and select a target from the tray or embedded panel. Both require OK on the interactive Windows desktop. Cancel is the default, and the request expires after 30 seconds. The tray loads in the background. The panel shows account and workspace ordinals.
 
-A retry that may run or an unprocessed command blocks switching. A sent request is never replayed. If browser sign-in cannot be opened or the caller cancels, the switcher attempts to cancel sign-in. Check in Codex when the result is unknown. Switching may close loaded Codex threads, so save your work first.
+Before sending, the switcher rechecks the approved backend process and target, active Codex work, retry state, and queued commands. It sends the request once. The panel and tray can show the latest recorded result. Check in Codex if the result is unknown or browser sign-in still needs confirmation.
 
-The dialog does not protect against a model that already controls the shell or desktop. Live host acceptance remains on the [roadmap](ROADMAP.md). See [Account switch security boundaries](docs/ACCOUNT_SWITCH_SECURITY.md) for the protocol and remaining races.
+Other Codex clients can start new work after the last check. Switching can close loaded conversations. See the [roadmap](ROADMAP.md) for live host acceptance and [Account switch security boundaries](docs/ACCOUNT_SWITCH_SECURITY.md) for the protocol and remaining races.
 
 ### Interface Language (Traditional Chinese / English)
 

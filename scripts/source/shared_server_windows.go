@@ -47,6 +47,8 @@ type sharedServerState struct {
 	Version        string    `json:"version"`
 	StartedAt      time.Time `json:"started_at"`
 	LaunchMode     string    `json:"launch_mode,omitempty"`
+
+	ProcessCreationTime uint64 `json:"process_creation_time,omitempty"`
 }
 
 type sharedServerManager struct {
@@ -588,6 +590,8 @@ func (m *sharedServerManager) start(executable string) error {
 		return err
 	}
 	pid := command.Process.Pid
+	// A missing creation timestamp disables account switching for this process.
+	created, _ := startedAccountProcessCreationTime(pid)
 	if err := command.Process.Release(); err != nil {
 		return err
 	}
@@ -595,7 +599,7 @@ func (m *sharedServerManager) start(executable string) error {
 		PID: pid, Endpoint: m.endpoint, CodexHome: m.codexHome,
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
 		ExecutableHash: hash, MCPConfigHash: mcpConfigHash,
-		StartedAt: time.Now().UTC(), LaunchMode: sharedServerLaunchMode,
+		StartedAt: time.Now().UTC(), LaunchMode: sharedServerLaunchMode, ProcessCreationTime: created,
 	}
 	if err := writeJSONAtomic(filepath.Join(m.dataDir, "shared-server.json"), state); err != nil {
 		_ = terminateProcessTree(context.Background(), pid)

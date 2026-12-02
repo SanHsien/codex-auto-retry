@@ -135,6 +135,15 @@ func (d *daemon) tick(ctx context.Context, now time.Time) error {
 		return errStopRequested
 	}
 
+	retryLock, err := acquireAccountRetryLock(d.dataDir, false)
+	if errors.Is(err, errAccountRetryLockBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer retryLock.Close()
+
 	tickStarted := time.Now()
 	d.processSharedRecovery(ctx, now)
 	controllerReady := d.controllerRestartReady(ctx, now)
@@ -947,6 +956,14 @@ func (d *daemon) dispatchDueLocked(now time.Time) []RetryJob {
 
 func (d *daemon) runJob(ctx context.Context, job RetryJob) {
 	defer d.wg.Done()
+	retryLock, err := d.waitAccountRetryLock(ctx)
+	if err != nil {
+		d.mu.Lock()
+		delete(d.active, job.ThreadID)
+		d.mu.Unlock()
+		return
+	}
+	defer retryLock.Close()
 	if job.Kind == jobGoalBlock {
 		d.runGoalBlockJob(ctx, job)
 		return
@@ -1101,4 +1118,18 @@ func (d *daemon) writeStatusLocked(running bool, rootCount int) error {
 		d.logger.Printf("status save recovered category=status_write")
 	}
 	return nil
+}
+
+func (d *daemon) waitAccountRetryLock(ctx context.Context) (*os.File, error) {
+	for {
+		lock, err := acquireAccountRetryLock(d.dataDir, false)
+		if !errors.Is(err, errAccountRetryLockBusy) {
+			return lock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

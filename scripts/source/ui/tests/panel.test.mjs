@@ -99,7 +99,7 @@ test("account switches require explicit success evidence", async () => {
   for (const response of [{}, { structuredContent: null }, { structuredContent: { switched: false } }]) {
     const ui = panel();
     ui.response(response);
-    await ui.run('switchAccountWorkspace("session", "workspace", "test")');
+    await ui.run('switchAccountWorkspace("opaque", "test")');
     assert.match(ui.elements.get("notice").textContent, /未確認|unconfirmed/);
   }
 });
@@ -107,10 +107,10 @@ test("account switches require explicit success evidence", async () => {
 test("account names and notices are literal text, including hostile HTML", async () => {
   const ui = panel();
   const hostile = '<img src=x onerror="alert(1)">';
-  ui.run(`accountSessions = {available:true,sessions:[{session_id:"s",email:${JSON.stringify(hostile)},workspaces:[{account_id:"a",name:${JSON.stringify(hostile)},kind:"workspace",active:false}]}]}; renderAccountSessions()`);
+  ui.run(`accountSessions = {available:true,sessions:[{label:"帳號 / Account 1",workspaces:[{target:"opaque",label:${JSON.stringify(hostile)},kind:"workspace",active:false}]}]}; renderAccountSessions()`);
   assert.ok(ui.elements.get("account-workspace-list").children[0].textContent.includes(hostile));
   ui.response({ structuredContent: { switched: false, notice: hostile } });
-  await ui.run('switchAccountWorkspace("s", "a", "test")');
+  await ui.run('switchAccountWorkspace("opaque", "test")');
   assert.equal(ui.elements.get("notice").textContent, hostile);
   const source = readFileSync(new URL("../src/panel.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
@@ -169,4 +169,12 @@ test("account list arriving after shared mode was disabled is discarded", async 
   ui.run('accountSessionsGeneration++; accountSessions = null');
   await pending;
   assert.equal(ui.run('accountSessions'), null);
+});
+
+
+test("the persisted unknown outcome is available after reconnect", async () => {
+  const ui = panel();
+  ui.response({ structuredContent: { outcome: "unknown", updated_at: "2026-12-03T10:00:00Z" } });
+  await ui.run("loadAccountSwitchStatus()");
+  assert.match(ui.elements.get("account-switch-status").textContent, /切換結果未知|outcome unknown/);
 });

@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -56,18 +61,57 @@ type threadControlInput struct {
 }
 
 type switchAccountSessionInput struct {
-	SessionID string `json:"session_id" jsonschema:"Codex account session identifier from list_account_sessions"`
-	AccountID string `json:"account_id" jsonschema:"Target personal or business workspace account identifier from list_account_sessions"`
+	Target string `json:"target" jsonschema:"opaque target from the current list_account_sessions tool"`
+}
+
+type mcpAccountWorkspace struct {
+	Target string `json:"target"`
+	Label  string `json:"label"`
+	Kind   string `json:"kind,omitempty"`
+	Active bool   `json:"active"`
+}
+
+type mcpAccountSession struct {
+	Label      string                `json:"label"`
+	Workspaces []mcpAccountWorkspace `json:"workspaces"`
+}
+
+type mcpAccountListResult struct {
+	Available bool                `json:"available"`
+	Reason    string              `json:"reason,omitempty"`
+	Sessions  []mcpAccountSession `json:"sessions"`
 }
 
 type mcpAccountSwitchResult struct {
-	Switched                   bool             `json:"switched"`
-	LoginRequired              bool             `json:"login_required"`
-	AlreadyActive              bool             `json:"already_active,omitempty"`
-	ActiveSessionID            string           `json:"active_session_id,omitempty"`
-	SelectedWorkspaceAccountID string           `json:"selected_workspace_account_id,omitempty"`
-	Notice                     string           `json:"notice,omitempty"`
-	Sessions                   []AccountSession `json:"sessions,omitempty"`
+	Switched      bool   `json:"switched"`
+	LoginRequired bool   `json:"login_required"`
+	AlreadyActive bool   `json:"already_active,omitempty"`
+	Notice        string `json:"notice,omitempty"`
+}
+
+func mcpAccountTarget(key []byte, sessionID, accountID string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(sessionID + "\x00" + accountID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func publicAccountList(key []byte, list AccountSessionListResult) mcpAccountListResult {
+	result := mcpAccountListResult{
+		Available: list.Available, Reason: list.Reason, Sessions: make([]mcpAccountSession, 0, len(list.Sessions)),
+	}
+	for i, session := range list.Sessions {
+		publicSession := mcpAccountSession{
+			Label: fmt.Sprintf("帳號 / Account %d", i+1), Workspaces: make([]mcpAccountWorkspace, 0, len(session.Workspaces)),
+		}
+		for j, ws := range session.Workspaces {
+			publicSession.Workspaces = append(publicSession.Workspaces, mcpAccountWorkspace{
+				Target: mcpAccountTarget(key, session.SessionID, ws.AccountID),
+				Label:  fmt.Sprintf("工作區 / Workspace %d", j+1), Kind: publicAccountKind(ws.Kind), Active: ws.Active,
+			})
+		}
+		result.Sessions = append(result.Sessions, publicSession)
+	}
+	return result
 }
 
 func managementMCPTransport(reader io.ReadCloser, writer io.Writer, cancel context.CancelFunc) mcp.Transport {
@@ -127,6 +171,11 @@ func runManagementMCP(dataDir string) error {
 	})
 	go guard.Run(ctx)
 	err = server.Run(ctx, managementMCPTransport(os.Stdin, os.Stdout, cancel))
+	cancel()
+	// A sent switch has a detached, bounded response window. Keep the process
+	// alive until that window and the persisted outcome are settled.
+	accountSwitchMutex.Lock()
+	accountSwitchMutex.Unlock()
 	select {
 	case sample := <-memoryTriggered:
 		showMemoryLimitAlert(sample, config.MemoryLimitMB)
@@ -296,19 +345,34 @@ func newManagementMCPServer(service *managementService, serviceCtx context.Conte
 		return nil, snapshot, err
 	})
 
+	accountTargetKey := make([]byte, 32)
+	_, keyErr := rand.Read(accountTargetKey)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Meta:        accountToolMeta(),
+		Name:        "get_account_switch_status",
+		Title:       "???????? / Last account switch outcome",
+		Description: "????????????? / Read the latest account switch record.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false)},
+	}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, accountSwitchStatus, error) {
+		return nil, service.readAccountSwitchStatus(), nil
+	})
+
 	mcp.AddTool(server, &mcp.Tool{
 		Meta:        accountToolMeta(),
 		Name:        "list_account_sessions",
 		Title:       "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces",
 		Description: "從共用 Codex 後端查詢目前可用的個人帳號與商務工作區清單。 / Query available personal and business workspaces from the shared Codex backend.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false), Title: "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces"},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, AccountSessionListResult, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, mcpAccountListResult, error) {
+		if keyErr != nil {
+			return nil, mcpAccountListResult{}, accountSwitchError("????????", "Cannot generate switch handles")
+		}
 		result, err := service.listAccountSessions(ctx, true)
-		result.Sessions = maskAccountSessions(result.Sessions)
 		if err != nil {
 			err = accountSwitchError("無法讀取帳號清單", "Cannot list accounts")
 		}
-		return nil, result, err
+		return nil, publicAccountList(accountTargetKey, result), err
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -327,11 +391,15 @@ func newManagementMCPServer(service *managementService, serviceCtx context.Conte
 		if ctx.Err() != nil {
 			cancel()
 		}
-		result, err := service.switchAccountSession(switchCtx, input.SessionID, input.AccountID)
+		if keyErr != nil || len(input.Target) != sha256.Size*2 {
+			return nil, mcpAccountSwitchResult{}, accountSwitchError("??????????????", "Invalid switch handle; refresh the list")
+		}
+		result, err := service.runAccountSwitch(switchCtx, func(choice accountWorkspaceChoice) bool {
+			return hmac.Equal([]byte(input.Target), []byte(mcpAccountTarget(accountTargetKey, choice.SessionID, choice.AccountID)))
+		})
 		return nil, mcpAccountSwitchResult{
 			Switched: result.Switched, LoginRequired: result.LoginRequired, AlreadyActive: result.AlreadyActive,
-			ActiveSessionID: result.ActiveSessionID, SelectedWorkspaceAccountID: result.SelectedWorkspaceAccountID,
-			Notice: result.Notice, Sessions: maskAccountSessions(result.Sessions),
+			Notice: result.Notice,
 		}, err
 	})
 
