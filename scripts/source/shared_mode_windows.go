@@ -406,10 +406,9 @@ func (m *sharedServerManager) ownedEnvironmentBackupMatchesCurrent() bool {
 	return err == nil && present && current == backup.InstalledValue
 }
 
-// CleanupIfUnused restores the owned environment and stops the owned server
-// only after Codex Desktop is gone when that server is still alive. A dead
-// server has no process to disrupt, so its stale state and endpoint backup can
-// be removed immediately.
+// CleanupIfUnused restores the owned environment and stops the backend once
+// a live root is no longer in use. A missing adopted root still leaves its
+// descendants unverified, so StopOwned retains the record.
 func (m *sharedServerManager) CleanupIfUnused(ctx context.Context) error {
 	if m == nil || !m.hasOwnedCleanupArtifacts() {
 		return nil
@@ -466,26 +465,53 @@ func (m *sharedServerManager) ValidateOwned(ctx context.Context) error {
 }
 
 func (m *sharedServerManager) StopOwned(ctx context.Context) error {
+	sharedServerCleanupRecords.Lock()
+	defer sharedServerCleanupRecords.Unlock()
 	state, err := m.readState()
-	if errors.Is(err, os.ErrNotExist) {
+	if err != nil || !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if err != nil {
-		return nil
+	key := m.cleanupRecordKey()
+	record := sharedServerCleanupRecords.byPath[key]
+	if record.pid != state.PID || !record.startedAt.Equal(state.StartedAt) {
+		record = sharedServerCleanupRecord{pid: state.PID, startedAt: state.StartedAt}
 	}
-	if !m.sharedServerStateOwnedForCleanup(state) {
-		return nil
-	}
-	handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
-	if err == nil {
-		defer windows.CloseHandle(handle)
-		if err := m.stopOwnedProcess(ctx, handle, state); err != nil {
-			return err
+	if !record.complete {
+		if record.job != 0 {
+			if m.liveServerInUse(state) {
+				return errSharedServerMigrationDeferred
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+			defer cancel()
+			if err := terminateBackendJob(terminateCtx, record.job); err != nil {
+				return fmt.Errorf("%w: terminate backend job: %w", errSharedServerCleanupIncomplete, err)
+			}
+		} else {
+			handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
+			if processGoneError(err) {
+				return fmt.Errorf("%w: adopted backend root is gone: %w", errSharedServerCleanupIncomplete, err)
+			}
+			if err != nil {
+				return fmt.Errorf("%w: %w: %w", errSharedServerCleanupIncomplete, errSharedServerOwnershipUnknown, err)
+			}
+			defer windows.CloseHandle(handle)
+			if err := m.stopOwnedProcess(ctx, handle, state); err != nil {
+				return err
+			}
 		}
-	} else if !processGoneError(err) {
-		return errSharedServerOwnershipUnknown
+		record.complete = true
+		sharedServerCleanupRecords.byPath[key] = record
 	}
-	_ = os.Remove(filepath.Join(m.dataDir, "shared-server.json"))
+	if err := os.Remove(m.statePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: remove shared-server record: %w", errSharedServerCleanupIncomplete, err)
+	}
+	if record.job != 0 {
+		_ = windows.CloseHandle(record.job)
+	}
+	delete(sharedServerCleanupRecords.byPath, key)
 	return nil
 }
 
@@ -495,13 +521,13 @@ func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windo
 		return errSharedServerOwnershipUnknown
 	}
 	if !running {
-		return nil
+		return fmt.Errorf("%w: adopted backend root has exited", errSharedServerCleanupIncomplete)
 	}
 	if m.serverHasPotentialUsers(state) {
 		return errSharedServerMigrationDeferred
 	}
 	if !stopOwnedOwnershipProbe(ctx, handle, state) {
-		return errSharedServerOwnershipUnknown
+		return fmt.Errorf("%w: %w", errSharedServerCleanupIncomplete, errSharedServerOwnershipUnknown)
 	}
 	if !executableMatchesNow(state) {
 		// Refresh the cached hash before later checks decide whether to try again.
@@ -517,7 +543,10 @@ func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windo
 	}
 	terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
 	defer cancel()
-	return stopOwnedTerminate(terminateCtx, handle)
+	if err := stopOwnedTerminate(terminateCtx, handle); err != nil {
+		return fmt.Errorf("%w: %w", errSharedServerCleanupIncomplete, err)
+	}
+	return nil
 }
 
 func setOwnedSharedEnvironment(dataDir, desired string) (sharedEnvironmentResult, error) {

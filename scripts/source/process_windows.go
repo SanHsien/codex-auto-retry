@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -27,6 +28,75 @@ func hiddenInheritedConsoleAttributes() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNewConsole | createNewProcessGroup,
+	}
+}
+
+var procResumeBackend = modTransportNTDLL.NewProc("NtResumeProcess")
+
+// Start suspended so the backend cannot create a child before it joins the
+// job. Explicit termination allows an active backend to survive a manager
+// process exit, as it did before; a later process can adopt its record.
+func startProcessInJob(command *exec.Cmd) (windows.Handle, time.Time, error) {
+	if err := procResumeBackend.Find(); err != nil {
+		return 0, time.Time{}, err
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	command.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	if err := command.Start(); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, time.Time{}, err
+	}
+	abort := func(err error) (windows.Handle, time.Time, error) {
+		_ = windows.CloseHandle(job)
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return 0, time.Time{}, err
+	}
+	handle, err := openSharedServerProcess(command.Process.Pid, windows.PROCESS_TERMINATE|windows.PROCESS_SET_QUOTA|windows.PROCESS_SUSPEND_RESUME)
+	if err != nil {
+		return abort(err)
+	}
+	defer windows.CloseHandle(handle)
+	created, err := processCreatedAt(handle)
+	if err != nil {
+		return abort(err)
+	}
+	if err := windows.AssignProcessToJobObject(job, handle); err != nil {
+		return abort(err)
+	}
+	status, _, _ := procResumeBackend.Call(uintptr(handle))
+	if status != 0 {
+		return abort(windows.NTStatus(status))
+	}
+	return job, time.Unix(0, created).UTC(), nil
+}
+
+func terminateBackendJob(ctx context.Context, job windows.Handle) error {
+	if err := windows.TerminateJobObject(job, 1); err != nil {
+		return err
+	}
+	// Job handles are not signaled for explicit termination. Check accounting
+	// before deleting the record so a retry cannot start over a live listener.
+	var accounting struct {
+		UserTime, KernelTime, PeriodUserTime, PeriodKernelTime           int64
+		PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses uint32
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+			uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil)
+		if err != nil || accounting.ActiveProcesses == 0 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -51,13 +121,9 @@ type treeProcess struct {
 	created int64
 }
 
-// Use the verified root handle and retain every descendant handle until cleanup
-// finishes. The snapshot supplies candidates only: a PID in it may be stale.
+// Retained handles keep the verified parent identities stable across snapshots.
 func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) error {
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if running, err := processHandleRunning(root); err != nil || !running {
 		return err
 	}
 	pid, err := windows.GetProcessId(root)
@@ -68,39 +134,78 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 	if err != nil {
 		return err
 	}
-	children, err := snapshotProcessChildren()
-	if err != nil {
-		return err
-	}
 	tree := []treeProcess{{handle: root, pid: pid, created: created}}
+	parents := map[uint32]uint32{pid: 0}
 	defer func() {
 		for _, child := range tree[1:] {
 			_ = windows.CloseHandle(child.handle)
 		}
 	}()
-	for i := 0; i < len(tree); i++ {
+	const maxPasses = 8
+	for pass := 0; pass < maxPasses; pass++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for _, childPID := range children[tree[i].pid] {
-			child, err := openVerifiedChild(tree[i], childPID)
-			if err != nil {
-				return fmt.Errorf("verify backend descendant %d: %w", childPID, err)
+		if err := requireRunningTreeRoot(root); err != nil {
+			return err
+		}
+		children, err := snapshotVerifiedTreeChildren()
+		if err != nil {
+			return err
+		}
+		before := len(tree)
+		for i := 0; i < len(tree); i++ {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			if child.handle != 0 {
+			for _, childPID := range children[tree[i].pid] {
+				if parentPID, seen := parents[childPID]; seen {
+					if parentPID != tree[i].pid {
+						return fmt.Errorf("snapshot parent changed for process %d", childPID)
+					}
+					continue
+				}
+				child, err := openVerifiedChild(tree[i], childPID)
+				if err != nil {
+					return fmt.Errorf("verify backend descendant %d: %w", childPID, err)
+				}
+				parents[childPID] = tree[i].pid
 				tree = append(tree, child)
 			}
 		}
+		if pass > 0 && len(tree) == before {
+			break
+		}
+		if pass == maxPasses-1 {
+			return errors.New("backend process snapshots did not stabilize")
+		}
 	}
-	// Stop the deepest descendants first. On failure the root stays available
-	// for a later ownership-checked cleanup attempt.
-	for i := len(tree) - 1; i >= 0; i-- {
+	if err := requireRunningTreeRoot(root); err != nil {
+		return err
+	}
+	// Stop deepest descendants first. Keep the root available for retry when
+	// a branch cannot be verified or stopped. Once cleanup starts, the root
+	// may exit on its own in response to losing a child.
+	for i := len(tree) - 1; i >= 1; i-- {
 		if err := terminateProcessHandle(ctx, tree[i].handle); err != nil {
 			return fmt.Errorf("stop backend process %d: %w", tree[i].pid, err)
 		}
 	}
+	return terminateProcessHandle(ctx, root)
+}
+
+func requireRunningTreeRoot(handle windows.Handle) error {
+	running, err := processHandleRunning(handle)
+	if err != nil {
+		return err
+	}
+	if !running {
+		return errors.New("backend tree root has exited")
+	}
 	return nil
 }
+
+var snapshotVerifiedTreeChildren = snapshotProcessChildren
 
 func snapshotProcessChildren() (map[uint32][]uint32, error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
@@ -123,9 +228,6 @@ func snapshotProcessChildren() (map[uint32][]uint32, error) {
 
 func openVerifiedChild(parent treeProcess, pid uint32) (treeProcess, error) {
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
-	if processGoneError(err) {
-		return treeProcess{}, nil
-	}
 	if err != nil {
 		return treeProcess{}, err
 	}
@@ -138,15 +240,18 @@ func openVerifiedChild(parent treeProcess, pid uint32) (treeProcess, error) {
 
 func verifyChildHandle(parent treeProcess, pid uint32, handle windows.Handle) (treeProcess, error) {
 	created, err := processCreatedAt(handle)
-	if err != nil || created <= parent.created {
+	if err != nil {
 		return treeProcess{}, err
+	}
+	if created <= parent.created {
+		return treeProcess{}, errors.New("descendant creation time does not follow its parent")
 	}
 	var info windows.PROCESS_BASIC_INFORMATION
 	if err := windows.NtQueryInformationProcess(handle, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil); err != nil {
 		return treeProcess{}, err
 	}
 	if info.InheritedFromUniqueProcessId != uintptr(parent.pid) {
-		return treeProcess{}, nil
+		return treeProcess{}, errors.New("descendant parent PID changed")
 	}
 	return treeProcess{handle: handle, pid: pid, created: created}, nil
 }

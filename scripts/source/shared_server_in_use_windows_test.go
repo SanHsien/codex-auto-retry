@@ -165,6 +165,31 @@ func TestStopOwnedCancelledDuringChecksDoesNotTerminate(t *testing.T) {
 	}
 }
 
+func TestStopOwnedReportsStateRemovalFailure(t *testing.T) {
+	f := newStopFixture(t)
+	stateHandle, err := windows.CreateFile(windows.StringToUTF16Ptr(f.statePath), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.manager.StopOwned(context.Background())
+	_ = windows.CloseHandle(stateHandle)
+	if !errors.Is(err, errSharedServerCleanupIncomplete) || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("blocked deletion = %v, want incomplete with sharing violation", err)
+	}
+	if _, err := os.Stat(f.statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.StopOwned(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.terminated != 1 {
+		t.Fatalf("record removal retry repeated termination %d times", f.terminated)
+	}
+	if _, err := os.Stat(f.statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("record removal retry left the record: %v", err)
+	}
+}
+
 func TestStopOwnedFinishesTerminationOnceStarted(t *testing.T) {
 	f := newStopFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())

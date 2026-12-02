@@ -135,6 +135,10 @@ func codexAppMCPOverrideFromFile(path string) (string, error) {
 	if len(object) == 0 {
 		return "", errors.New("codex_app definition is empty")
 	}
+	return encodeCodexAppMCPOverride(object, filepath.Dir(path))
+}
+
+func encodeCodexAppMCPOverride(object map[string]json.RawMessage, configDir string) (string, error) {
 	// `type` belongs to the plugin JSON format. The app-server's effective
 	// config infers stdio from `command`; forwarding this compatibility field
 	// is what caused older shared servers to report "invalid transport".
@@ -155,7 +159,10 @@ func codexAppMCPOverrideFromFile(path string) (string, error) {
 			return "", fmt.Errorf("codex_app cwd is invalid: %w", err)
 		}
 		if value != "" && !filepath.IsAbs(value) {
-			absolute := filepath.Join(filepath.Dir(path), value)
+			absolute, err := filepath.Abs(filepath.Join(configDir, value))
+			if err != nil {
+				return "", err
+			}
 			encoded, marshalErr := json.Marshal(filepath.Clean(absolute))
 			if marshalErr != nil {
 				return "", marshalErr
@@ -172,6 +179,48 @@ func codexAppMCPOverrideFromFile(path string) (string, error) {
 		return "", err
 	}
 	return codexAppMCPOverridePrefix + value, nil
+}
+
+// The generator emits JSON-shaped inline values with equals signs and Go
+// quoted strings. Convert that representation back into JSON and require an
+// exact encoder round trip, including the generator's field validation.
+func isGeneratedCodexAppMCPOverride(override string) bool {
+	table, ok := strings.CutPrefix(override, codexAppMCPOverridePrefix)
+	if !ok {
+		return false
+	}
+	var decoded strings.Builder
+	for len(table) > 0 {
+		switch table[0] {
+		case '"':
+			quoted, err := strconv.QuotedPrefix(table)
+			if err != nil {
+				return false
+			}
+			value, err := strconv.Unquote(quoted)
+			if err != nil {
+				return false
+			}
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				return false
+			}
+			decoded.Write(encoded)
+			table = table[len(quoted):]
+			continue
+		case '=':
+			decoded.WriteByte(':')
+		default:
+			decoded.WriteByte(table[0])
+		}
+		table = table[1:]
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(decoded.String()), &object); err != nil {
+		return false
+	}
+	canonical, err := encodeCodexAppMCPOverride(object, "")
+	return err == nil && canonical == override
 }
 
 func jsonToTOMLInline(raw []byte) (string, error) {

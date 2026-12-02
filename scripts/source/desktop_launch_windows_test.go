@@ -3,8 +3,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,16 +29,20 @@ func TestSafeLauncherRequiresRPCInitialization(t *testing.T) {
 	for _, scenario := range []string{"healthy", "stalled", "error", "oversized"} {
 		t.Run(scenario, func(t *testing.T) {
 			upgrader := websocket.Upgrader{}
+			received := make(chan string, 1)
+			release := make(chan struct{})
+			defer close(release)
 			server := newTestLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := upgrader.Upgrade(w, r, nil)
 				if err != nil {
 					return
 				}
 				defer conn.Close()
-				var request map[string]json.RawMessage
+				var request struct{ Method string }
 				if conn.ReadJSON(&request) != nil {
 					return
 				}
+				received <- request.Method
 				switch scenario {
 				case "healthy":
 					_ = conn.WriteJSON(map[string]any{"id": 1, "result": map[string]any{"userAgent": "test"}})
@@ -47,22 +51,61 @@ func TestSafeLauncherRequiresRPCInitialization(t *testing.T) {
 				case "oversized":
 					_ = conn.WriteMessage(websocket.TextMessage, []byte(strings.Repeat("x", 70000)))
 				}
-				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-				_, _, _ = conn.ReadMessage()
+				// Leave the peer open until the test has checked the result.
+				<-release
 			}))
 			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			cmd := exec.CommandContext(ctx, powerShell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ". $env:LAUNCH_PROBE_SCRIPT; [Console]::Write((Test-CodexLaunchWebSocket $env:LAUNCH_PROBE_ENDPOINT))")
 			cmd.Env = append(os.Environ(), "LAUNCH_PROBE_SCRIPT="+script, "LAUNCH_PROBE_ENDPOINT=ws"+strings.TrimPrefix(server.URL, "http"))
 			cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-			output, err := cmd.CombinedOutput()
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			finished := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				defer close(finished)
+				done <- cmd.Wait()
+			}()
+			defer func() {
+				cancel()
+				<-finished
+			}()
+			startup := time.NewTimer(45 * time.Second)
+			defer startup.Stop()
+			var method string
+			select {
+			case method = <-received:
+			case err := <-done:
+				// The reply may already have arrived before this goroutine ran.
+				select {
+				case method = <-received:
+					done <- err
+				default:
+					t.Fatalf("probe exited before sending initialize: %q (%v)", output.String(), err)
+				}
+			case <-startup.C:
+				t.Fatal("PowerShell did not send initialize before the startup deadline")
+			}
+			if method != "initialize" {
+				t.Fatalf("unexpected RPC method %q", method)
+			}
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(6 * time.Second):
+				t.Fatal("probe hung after sending initialize")
+			}
 			want := "False"
 			if scenario == "healthy" {
 				want = "True"
 			}
-			if err != nil || strings.TrimSpace(string(output)) != want {
-				t.Fatalf("probe %s: %s %v", scenario, output, err)
+			if err != nil || strings.TrimSpace(output.String()) != want {
+				t.Fatalf("probe %s: %s %v", scenario, output.String(), err)
 			}
 		})
 	}

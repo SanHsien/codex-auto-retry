@@ -33,6 +33,7 @@ var desktopRunningProbe = codexDesktopRunning
 
 var (
 	errSharedServerUnavailable       = errors.New("shared Codex app-server is unavailable")
+	errSharedServerCleanupIncomplete = errors.New("shared Codex app-server cleanup incomplete")
 	errSharedServerOwnershipUnknown  = errors.New("shared Codex app-server ownership could not be verified")
 	errSharedServerPortConflict      = errors.New("shared Codex app-server port is occupied")
 	errSharedServerPortReserved      = errors.New("shared Codex app-server port is reserved by Windows")
@@ -50,6 +51,27 @@ type sharedServerState struct {
 	Version        string    `json:"version"`
 	StartedAt      time.Time `json:"started_at"`
 	LaunchMode     string    `json:"launch_mode,omitempty"`
+}
+
+type sharedServerCleanupRecord struct {
+	pid       int
+	startedAt time.Time
+	job       windows.Handle
+	complete  bool
+}
+
+// Several managers can operate on the same data directory in one process.
+var sharedServerCleanupRecords = struct {
+	sync.Mutex
+	byPath map[string]sharedServerCleanupRecord
+}{byPath: make(map[string]sharedServerCleanupRecord)}
+
+func (m *sharedServerManager) statePath() string {
+	return filepath.Join(m.dataDir, "shared-server.json")
+}
+
+func (m *sharedServerManager) cleanupRecordKey() string {
+	return strings.ToLower(m.statePath())
 }
 
 type sharedServerManager struct {
@@ -232,6 +254,9 @@ func (m *sharedServerManager) Ensure(ctx context.Context) error {
 		if selectErr := m.selectAlternatePort(); selectErr != nil {
 			return err
 		}
+	}
+	if err := m.StopOwned(ctx); err != nil {
+		return err
 	}
 	executable, err := findCodexExecutable()
 	if err != nil {
@@ -424,24 +449,13 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 	if m.desktopIsRunning() {
 		return errSharedServerMigrationDeferred
 	}
-	if m.probe(ctx) == nil {
-		if !validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) ||
-			!m.SupportsHome(state.CodexHome) {
-			return errSharedServerPortConflict
-		}
-		handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
-		if err != nil {
-			return errSharedServerPortConflict
-		}
-		defer windows.CloseHandle(handle)
-		if !stopOwnedOwnershipProbe(ctx, handle, state) {
-			return errSharedServerPortConflict
-		}
-		stopCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		if err := stopOwnedTerminate(stopCtx, handle); err != nil {
-			return err
-		}
+	if !m.sharedServerStateOwnedForCleanup(state) ||
+		!validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) ||
+		!m.SupportsHome(state.CodexHome) {
+		return errSharedServerPortConflict
+	}
+	if err := m.StopOwned(ctx); err != nil {
+		return err
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
@@ -476,7 +490,7 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 }
 
 func (m *sharedServerManager) readState() (sharedServerState, error) {
-	data, err := os.ReadFile(filepath.Join(m.dataDir, "shared-server.json"))
+	data, err := os.ReadFile(m.statePath())
 	if err != nil {
 		return sharedServerState{}, err
 	}
@@ -561,8 +575,7 @@ func sharedServerCommandMatches(commandLine, endpoint string) bool {
 		return false
 	}
 	override := args[len(args)-3] // The optional -c value precedes --listen.
-	table, ok := strings.CutPrefix(override, codexAppMCPOverridePrefix+"{")
-	return ok && len(table) > 1 && strings.HasSuffix(table, "}") &&
+	return isGeneratedCodexAppMCPOverride(override) &&
 		slices.Equal(args, sharedServerStartArguments(endpoint, override))
 }
 
@@ -602,6 +615,11 @@ func (m *sharedServerManager) PrivateMemoryBytes(ctx context.Context) (uint64, e
 }
 
 func (m *sharedServerManager) start(executable string) error {
+	sharedServerCleanupRecords.Lock()
+	defer sharedServerCleanupRecords.Unlock()
+	if _, err := os.Lstat(m.statePath()); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: previous shared-server record is still present or unreadable", errSharedServerCleanupIncomplete)
+	}
 	if info, err := os.Stat(executable); err != nil || info.IsDir() {
 		return errors.New("Codex executable is missing")
 	}
@@ -613,8 +631,7 @@ func (m *sharedServerManager) start(executable string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errSharedAppServerConfigInvalid, err)
 	}
-	arguments := sharedServerStartArguments(m.endpoint, mcpOverride)
-	command := exec.Command(executable, arguments...)
+	command := exec.Command(executable, sharedServerStartArguments(m.endpoint, mcpOverride)...)
 	command.Env = replaceEnvironmentValue(os.Environ(), "CODEX_HOME", m.codexHome)
 	command.Stdin = nil
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
@@ -625,7 +642,8 @@ func (m *sharedServerManager) start(executable string) error {
 	command.Stdout = devNull
 	command.Stderr = devNull
 	command.SysProcAttr = hiddenInheritedConsoleAttributes()
-	if err := command.Start(); err != nil {
+	job, startedAt, err := startProcessInJob(command)
+	if err != nil {
 		return err
 	}
 	pid := command.Process.Pid
@@ -633,10 +651,18 @@ func (m *sharedServerManager) start(executable string) error {
 		PID: pid, Endpoint: m.endpoint, CodexHome: m.codexHome,
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
 		ExecutableHash: hash, MCPConfigHash: mcpConfigHash,
-		StartedAt: time.Now().UTC(), LaunchMode: sharedServerLaunchMode,
+		StartedAt: startedAt, LaunchMode: sharedServerLaunchMode,
 	}
-	if err := writeJSONAtomic(filepath.Join(m.dataDir, "shared-server.json"), state); err != nil {
-		return errors.Join(err, discardSharedServerLaunch(command))
+	if err := writeJSONAtomic(m.statePath(), state); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), stopOwnedTerminateTimeout)
+		defer cancel()
+		stopErr := terminateBackendJob(ctx, job)
+		_ = windows.CloseHandle(job)
+		_ = command.Process.Release()
+		return errors.Join(err, stopErr)
+	}
+	sharedServerCleanupRecords.byPath[m.cleanupRecordKey()] = sharedServerCleanupRecord{
+		pid: pid, startedAt: startedAt, job: job,
 	}
 	if err := command.Process.Release(); err != nil {
 		return err
@@ -645,24 +671,6 @@ func (m *sharedServerManager) start(executable string) error {
 		m.logger.Printf("shared app-server starting pid=%d port=%d", pid, m.config.SharedAppServerPort)
 	}
 	return nil
-}
-
-func discardSharedServerLaunch(command *exec.Cmd) error {
-	// The handle retained by exec.Cmd keeps this process object and its PID
-	// alive while we acquire a handle for the tree walk.
-	handle, err := openSharedServerProcess(command.Process.Pid, windows.PROCESS_TERMINATE)
-	if err == nil {
-		defer windows.CloseHandle(handle)
-		ctx, cancel := context.WithTimeout(context.Background(), stopOwnedTerminateTimeout)
-		defer cancel()
-		err = terminateVerifiedProcessTree(ctx, handle)
-	}
-	if err == nil || command.Process.Kill() == nil {
-		_ = command.Wait()
-	} else {
-		_ = command.Process.Release()
-	}
-	return err
 }
 
 // sharedServerStartArguments keeps the app-server command line in one place so

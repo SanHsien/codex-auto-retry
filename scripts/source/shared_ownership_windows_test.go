@@ -3,8 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"os"
@@ -19,7 +23,29 @@ import (
 )
 
 func runSharedOwnershipChild() {
+	if path := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_JOB_PID_PATH"); path != "" {
+		if path == "child" {
+			time.Sleep(20 * time.Second)
+			return
+		}
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_JOB_PID_PATH=child")
+		if err := child.Start(); err != nil {
+			os.Exit(1)
+		}
+		if err := os.WriteFile(path, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+			_ = child.Process.Kill()
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD") == "1" {
+		if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_DELAY_CHILD") == "1" {
+			fmt.Fprintln(os.Stdout, "ready")
+			if _, err := bufio.NewReader(os.Stdin).ReadByte(); err != nil {
+				return
+			}
+		}
 		child := exec.Command(os.Args[0])
 		child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD=0")
 		child.Stdin = os.Stdin
@@ -40,7 +66,7 @@ func sharedOwnershipChild(t *testing.T, endpoint string) (context.Context, share
 	return startSharedOwnershipChild(t, endpoint, nil)
 }
 
-func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *windows.Handle) (context.Context, sharedServerState) {
+func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *windows.Handle, trigger ...*func()) (context.Context, sharedServerState) {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -52,6 +78,9 @@ func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *window
 	child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_CHILD=1")
 	if grandchild != nil {
 		child.Env = append(child.Env, "CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD=1")
+	}
+	if len(trigger) != 0 {
+		child.Env = append(child.Env, "CODEX_AUTO_RETRY_OWNERSHIP_DELAY_CHILD=1")
 	}
 	input, err := child.StdinPipe()
 	if err != nil {
@@ -65,18 +94,25 @@ func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *window
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); _ = input.Close(); _ = child.Wait() })
-	line, err := bufio.NewReader(output).ReadString('\n')
-	if err != nil {
-		t.Fatalf("ownership child failed to start: %q, %v", line, err)
+	reader := bufio.NewReader(output)
+	readLine := func() string {
+		t.Helper()
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("ownership child failed to start: %q, %v", line, err)
+		}
+		return strings.TrimSpace(line)
 	}
-	if grandchild != nil {
-		pid, parseErr := strconv.Atoi(strings.TrimSpace(line))
-		if parseErr != nil || pid <= 0 {
+	readGrandchild := func() {
+		t.Helper()
+		line := readLine()
+		pid, err := strconv.Atoi(line)
+		if err != nil || pid <= 0 {
 			t.Fatalf("grandchild failed to start: %q", line)
 		}
-		handle, openErr := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
-		if openErr != nil {
-			t.Fatal(openErr)
+		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+		if err != nil {
+			t.Fatal(err)
 		}
 		t.Cleanup(func() {
 			_ = input.Close()
@@ -84,8 +120,24 @@ func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *window
 			_ = windows.CloseHandle(handle)
 		})
 		*grandchild = handle
-	} else if line != "ready\n" {
-		t.Fatalf("ownership child failed to start: %q", line)
+	}
+	switch {
+	case len(trigger) != 0:
+		if line := readLine(); line != "ready" {
+			t.Fatalf("ownership child failed to start: %q", line)
+		}
+		*trigger[0] = func() {
+			if _, err := input.Write([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			readGrandchild()
+		}
+	case grandchild != nil:
+		readGrandchild()
+	default:
+		if line := readLine(); line != "ready" {
+			t.Fatalf("ownership child failed to start: %q", line)
+		}
 	}
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(child.Process.Pid))
 	if err != nil {
@@ -169,19 +221,75 @@ func TestSharedOwnershipIgnoresUndefinedExitTime(t *testing.T) {
 	}
 }
 
+func TestSharedServerLauncherUsesArgumentBuilder(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "shared_server_windows.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := 0
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "start" || fn.Recv == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Command" {
+				return true
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok || pkg.Name != "exec" {
+				return true
+			}
+			commands++
+			if len(call.Args) != 2 || !call.Ellipsis.IsValid() {
+				t.Fatal("launcher must pass the shared argument builder result as argv")
+			}
+			builder, ok := call.Args[1].(*ast.CallExpr)
+			if !ok {
+				t.Fatal("launcher argv does not come directly from the shared builder")
+			}
+			id, ok := builder.Fun.(*ast.Ident)
+			if !ok || id.Name != "sharedServerStartArguments" {
+				t.Fatal("launcher argv does not come directly from the shared builder")
+			}
+			return true
+		})
+	}
+	if commands != 1 {
+		t.Fatalf("found %d launcher exec.Command calls, want 1", commands)
+	}
+}
+
 func TestSharedServerCommandMatches(t *testing.T) {
 	const endpoint = "ws://127.0.0.1:4962"
 	launcherCommand := func(override string) string {
 		return windows.ComposeCommandLine(append([]string{"C:\\Program Files\\Codex\\codex.exe"}, sharedServerStartArguments(endpoint, override)...))
 	}
 	base := launcherCommand("")
+	encoded, err := json.Marshal(map[string]any{"command": "some path\\cmd.exe", "args": []string{"has=equals", "quote\" and slash\\"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "desktop-mcp.json")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf("{\"mcpServers\":{\"codex_app\":%s}}", encoded)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	override, err := codexAppMCPOverrideFromFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		command string
 		want    bool
 	}{
 		{"launcher", base, true},
-		{"launcher MCP override", launcherCommand(`mcp_servers.codex_app={"command"="some path\cmd.exe"}`), true},
+		{"launcher MCP override", launcherCommand(override), true},
 		{"equals", `codex.exe "app-server" --listen=` + endpoint, false},
 		{"missing value after equals", "codex.exe app-server --listen=" + endpoint + " --config", false},
 		{"missing value", base + " --config", false},
@@ -190,6 +298,11 @@ func TestSharedServerCommandMatches(t *testing.T) {
 		{"version", base + " --version", false},
 		{"unknown flag", base + " --other", false},
 		{"unrelated override", launcherCommand("other=value"), false},
+		{"invalid MCP table", launcherCommand("mcp_servers.codex_app={--help}"), false},
+		{"blank command", launcherCommand(`mcp_servers.codex_app={"command"=" "}`), false},
+		{"missing transport", launcherCommand(`mcp_servers.codex_app={"args"=["--help"]}`), false},
+		{"compatibility field", launcherCommand(`mcp_servers.codex_app={"command"="cmd.exe","type"="stdio"}`), false},
+		{"relative cwd", launcherCommand(`mcp_servers.codex_app={"command"="cmd.exe","cwd"="relative"}`), false},
 		{"prefix", "codex.exe app-server --listen " + endpoint + "0", false},
 		{"subcommand prefix", "codex.exe fake-app-server --listen " + endpoint, false},
 		{"other subcommand", "codex.exe exec app-server --listen " + endpoint, false},
@@ -318,5 +431,126 @@ func TestStopOwnedTerminatesWithoutTaskkill(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state was not removed after termination: %v", err)
+	}
+}
+
+func TestStopOwnedJobKillsGrandchildAfterRootExits(t *testing.T) {
+	listener := newTestLoopbackListener(t)
+	defer listener.Close()
+	config := defaultConfig()
+	config.SharedAppServerPort = listener.Addr().(*net.TCPAddr).Port
+	dataDir := t.TempDir()
+	manager := newSharedServerManager(config, dataDir, nil)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidPath := filepath.Join(dataDir, "grandchild.pid")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_JOB_PID_PATH", pidPath)
+	if err := manager.start(executable); err != nil {
+		t.Fatal(err)
+	}
+	state, err := manager.readState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := openSharedServerProcess(state.PID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(root)
+	if result, err := windows.WaitForSingleObject(root, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
+		t.Fatalf("root did not exit: %d, %v", result, err)
+	}
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(string(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := openSharedServerProcess(pid, windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child)
+	defer windows.TerminateProcess(child, 1)
+	if running, err := processHandleRunning(child); !running || err != nil {
+		t.Fatalf("grandchild did not survive its root: %v, %v", running, err)
+	}
+	// Stop can be called by a different manager in the same process.
+	if err := newSharedServerManager(config, dataDir, nil).StopOwned(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := windows.WaitForSingleObject(child, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
+		t.Fatalf("grandchild survived job cleanup: %d, %v", result, err)
+	}
+}
+
+func TestStopOwnedRescansVerifiedTree(t *testing.T) {
+	for _, unverifiable := range []bool{false, true} {
+		name := "late child"
+		if unverifiable {
+			name = "unverifiable branch"
+		}
+		t.Run(name, func(t *testing.T) {
+			listener := newTestLoopbackListener(t)
+			defer listener.Close()
+			config := defaultConfig()
+			config.SharedAppServerPort = listener.Addr().(*net.TCPAddr).Port
+			manager := newSharedServerManager(config, t.TempDir(), nil)
+			var grandchild windows.Handle
+			var spawn func()
+			ctx, child := startSharedOwnershipChild(t, manager.Endpoint(), &grandchild, &spawn)
+			state := ownedStateFixture(t, manager, child.Executable, child.PID)
+			state.StartedAt = child.StartedAt
+			statePath := filepath.Join(manager.dataDir, "shared-server.json")
+			if err := writeJSONAtomic(statePath, state); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := snapshotVerifiedTreeChildren
+			t.Cleanup(func() { snapshotVerifiedTreeChildren = snapshot })
+			var unrelated sharedServerState
+			if unverifiable {
+				_, unrelated = sharedOwnershipChild(t, manager.Endpoint())
+			}
+			passes := 0
+			snapshotVerifiedTreeChildren = func() (map[uint32][]uint32, error) {
+				passes++
+				children, err := snapshot()
+				if err != nil {
+					return nil, err
+				}
+				pid := uint32(state.PID)
+				if passes == 1 && !unverifiable {
+					spawn()
+				}
+				if unverifiable {
+					children[pid] = append(children[pid], uint32(unrelated.PID))
+				}
+				return children, nil
+			}
+			err := manager.StopOwned(ctx)
+			if unverifiable {
+				if !errors.Is(err, errSharedServerCleanupIncomplete) {
+					t.Fatalf("unverifiable branch cleanup = %v, want incomplete", err)
+				}
+				if !processIsRunning(unrelated.PID) {
+					t.Fatal("cleanup stopped a process it could not verify")
+				}
+				if _, err := os.Stat(statePath); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status, err := windows.WaitForSingleObject(grandchild, 0); err != nil || status != windows.WAIT_OBJECT_0 {
+				t.Fatalf("grandchild survived %d snapshot passes: %d, %v", passes, status, err)
+			}
+		})
 	}
 }

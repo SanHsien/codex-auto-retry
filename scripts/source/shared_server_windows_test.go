@@ -130,7 +130,7 @@ func TestSelectAvailableSharedServerPortKeepsFreePreferredPort(t *testing.T) {
 	}
 }
 
-func TestStopOwnedCleansAlternatePortWhenConfigRetainsPreferredPort(t *testing.T) {
+func TestStopOwnedReportsGoneRootOnAlternatePort(t *testing.T) {
 	dataDir := t.TempDir()
 	config := defaultConfig()
 	config.SharedAppServerPort = 49621
@@ -153,11 +153,11 @@ func TestStopOwnedCleansAlternatePortWhenConfigRetainsPreferredPort(t *testing.T
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.StopOwned(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := manager.StopOwned(context.Background()); !errors.Is(err, errSharedServerCleanupIncomplete) {
+		t.Fatalf("cleanup = %v, want incomplete", err)
 	}
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("alternate-port state was not removed: %v", err)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("cleanup record was lost: %v", err)
 	}
 }
 
@@ -182,11 +182,11 @@ func TestStopOwnedDoesNotDependOnCurrentCodexHome(t *testing.T) {
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.StopOwned(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := manager.StopOwned(context.Background()); !errors.Is(err, errSharedServerCleanupIncomplete) {
+		t.Fatalf("cleanup = %v, want incomplete", err)
 	}
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("owned state tied to a previous Codex home was not removed: %v", err)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("cleanup record was lost: %v", err)
 	}
 }
 
@@ -349,7 +349,7 @@ func TestSharedServerAdoptsStateFromOlderPluginRelease(t *testing.T) {
 	}
 }
 
-func TestStopOwnedRemovesStaleStateAfterOwnedProcessExits(t *testing.T) {
+func TestStopOwnedRetainsStateAfterAdoptedRootExits(t *testing.T) {
 	dataDir := t.TempDir()
 	manager := newSharedServerManager(defaultConfig(), dataDir, nil)
 	manager.desktopRunning = func() bool { return false }
@@ -370,11 +370,11 @@ func TestStopOwnedRemovesStaleStateAfterOwnedProcessExits(t *testing.T) {
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.StopOwned(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := manager.StopOwned(context.Background()); !errors.Is(err, errSharedServerCleanupIncomplete) {
+		t.Fatalf("cleanup = %v, want incomplete", err)
 	}
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale owned state was not removed: %v", err)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("cleanup record was lost: %v", err)
 	}
 }
 
@@ -582,8 +582,8 @@ func TestCleanupSharedBackendFallsBackWhenConfigIsCorrupt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := cleanupSharedBackend(context.Background(), dataDir); err != nil {
-		t.Fatalf("fallback cleanup failed: %v", err)
+	if err := cleanupSharedBackend(context.Background(), dataDir); !errors.Is(err, errSharedServerCleanupIncomplete) {
+		t.Fatalf("fallback cleanup = %v, want incomplete", err)
 	}
 	if data, err := os.ReadFile(configPath); err != nil || string(data) != string(corrupt) {
 		t.Fatalf("fallback cleanup changed the corrupt config: data=%q err=%v", data, err)
@@ -595,8 +595,8 @@ func TestCleanupSharedBackendFallsBackWhenConfigIsCorrupt(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dataDir, "environment-backup.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("environment ownership backup was not consumed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "shared-server.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("owned shared-server state was not removed: %v", err)
+	if _, err := os.Stat(filepath.Join(dataDir, "shared-server.json")); err != nil {
+		t.Fatalf("incomplete cleanup lost its record: %v", err)
 	}
 }
 
@@ -672,8 +672,8 @@ func TestStartupSharedServerStateFailsOpenForDeadOwnedProcess(t *testing.T) {
 	if result.Reason != "codex_background_channel_unavailable" || !result.CanContinue || result.Config.SharedAppServerEnabled {
 		t.Fatalf("startup did not fail open through the main startup gate: %+v", result)
 	}
-	if result.CleanupErr != nil {
-		t.Fatalf("startup fail-open cleanup failed: %v", result.CleanupErr)
+	if !errors.Is(result.CleanupErr, errSharedServerCleanupIncomplete) {
+		t.Fatalf("startup fail-open cleanup = %v, want incomplete", result.CleanupErr)
 	}
 	loaded, err := loadOrCreateConfig(configPath)
 	if err != nil {
@@ -682,8 +682,8 @@ func TestStartupSharedServerStateFailsOpenForDeadOwnedProcess(t *testing.T) {
 	if loaded.SharedAppServerEnabled {
 		t.Fatal("startup fail-open did not persist shared mode disabled")
 	}
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dead owned state was not removed: %v", err)
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("incomplete cleanup lost its record: %v", err)
 	}
 }
 
