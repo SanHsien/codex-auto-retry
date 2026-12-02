@@ -58,6 +58,8 @@ jobs:
         run: .\scripts\build.ps1
 
       - name: Run race tests
+        env:
+          CODEX_AUTO_RETRY_CI_NATIVE_PROBES: "1"
         working-directory: scripts/source
         run: go test -race ./... -count=1
 

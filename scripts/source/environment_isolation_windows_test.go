@@ -26,6 +26,12 @@ const liveTestEnvironmentPrefix = "CODEX_AUTO_RETRY_"
 // Even an interrupted test suite must never change the live Desktop route or
 // leave values behind in the live user environment.
 func TestMain(m *testing.M) {
+	if os.Getenv("CAR_ACCOUNT_CHILD") == "1" {
+		fmt.Println("ready")
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		os.Exit(0)
+	}
 	// All defaults (including session discovery) resolve inside the test tree.
 	// These are process-local variables, never user/system environment settings.
 	home, homeErr := os.MkdirTemp(os.TempDir(), "car-unit-home-")
@@ -73,8 +79,10 @@ func TestMain(m *testing.M) {
 		}
 		return nil
 	}
-	desktopRunningProbe = func() bool { return false }
-	codexDesktopRunning = func() bool { return false }
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
+		desktopRunningProbe = func() bool { return false }
+		codexDesktopRunning = func() bool { return false }
+	}
 
 	code := m.Run()
 
@@ -149,4 +157,40 @@ func TestPersistentProductionRouteCannotBePublished(t *testing.T) {
 			t.Fatal("production routing publication was not rejected")
 		}
 	}
+}
+
+func TestRealRegistryEnvironmentFunctionsUseScratchKey(t *testing.T) {
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
+		t.Skip("isolated CI runner required for scratch HKCU writes")
+	}
+	previous := userEnvironmentSubKey
+	key := fmt.Sprintf(`Software\CodexAutoRetryTest-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	userEnvironmentSubKey = key
+	t.Cleanup(func() {
+		userEnvironmentSubKey = previous
+		if err := registry.DeleteKey(registry.CURRENT_USER, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			t.Error(err)
+		}
+	})
+	const name = "scratch"
+	check := func(want string, present bool) {
+		t.Helper()
+		got, exists, err := readRegistryUserEnvironment(name)
+		if err != nil || got != want || exists != present {
+			t.Fatalf("registry scratch read: value=%q present=%v err=%v", got, exists, err)
+		}
+	}
+	check("", false)
+	if err := writeRegistryUserEnvironment(name, "first"); err != nil {
+		t.Fatal(err)
+	}
+	check("first", true)
+	if err := restoreRegistryUserEnvironment(name, "restored", true); err != nil {
+		t.Fatal(err)
+	}
+	check("restored", true)
+	if err := restoreRegistryUserEnvironment(name, "", false); err != nil {
+		t.Fatal(err)
+	}
+	check("", false)
 }

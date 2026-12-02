@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -57,12 +58,21 @@ type appServerWireMessage struct {
 }
 
 func dialAppServerRPC(ctx context.Context, endpoint string) (*appServerRPCClient, error) {
+	return dialAppServerRPCVerified(ctx, endpoint, nil)
+}
+func dialAppServerRPCVerified(ctx context.Context, endpoint string, verify func(net.Conn) error) (*appServerRPCClient, error) {
 	// The endpoint is always loopback. Never send local recovery traffic through
 	// a user or corporate HTTP proxy, even when NO_PROXY is misconfigured.
 	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
 	connection, _, err := dialer.DialContext(ctx, endpoint, nil)
 	if err != nil {
 		return nil, err
+	}
+	if verify != nil {
+		if err := verify(connection.UnderlyingConn()); err != nil {
+			_ = connection.Close()
+			return nil, err
+		}
 	}
 	client := &appServerRPCClient{connection: connection}
 	client.nextID.Store(1)
@@ -82,25 +92,37 @@ func dialAppServerRPC(ctx context.Context, endpoint string) (*appServerRPCClient
 }
 
 func (c *appServerRPCClient) Call(ctx context.Context, method string, params any, destination any) error {
+	return c.callWithLimit(ctx, method, params, destination, 20*time.Second, nil)
+}
+
+// Only the account switch opts into a longer, bounded response wait.
+func (c *appServerRPCClient) callWithLimit(ctx context.Context, method string, params any, destination any, limit time.Duration, beforeSend func() error) error {
 	if c == nil || c.connection == nil {
 		return errors.New("app-server connection is unavailable")
 	}
 	id := c.nextID.Add(1)
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(limit)
 	if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
 		deadline = value
 	}
 	stopCancellation := context.AfterFunc(ctx, func() {
-		_ = c.connection.SetReadDeadline(time.Now())
-		_ = c.connection.SetWriteDeadline(time.Now())
+		_ = c.connection.UnderlyingConn().SetDeadline(time.Now())
 	})
 	defer stopCancellation()
+	_ = c.connection.SetReadDeadline(deadline)
 	_ = c.connection.SetWriteDeadline(deadline)
 	request := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if beforeSend != nil {
+		if err := beforeSend(); err != nil {
+			return err
+		}
+	}
 	if err := c.connection.WriteJSON(request); err != nil {
 		return &appServerCallError{Method: method, Err: err}
 	}
-	_ = c.connection.SetReadDeadline(deadline)
 	for {
 		_, data, err := c.connection.ReadMessage()
 		if err != nil {

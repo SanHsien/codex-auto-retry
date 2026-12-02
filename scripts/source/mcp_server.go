@@ -4,6 +4,8 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -58,15 +60,62 @@ type switchAccountSessionInput struct {
 	AccountID string `json:"account_id" jsonschema:"Target personal or business workspace account identifier from list_account_sessions"`
 }
 
+type mcpAccountSwitchResult struct {
+	Switched                   bool             `json:"switched"`
+	LoginRequired              bool             `json:"login_required"`
+	AlreadyActive              bool             `json:"already_active,omitempty"`
+	ActiveSessionID            string           `json:"active_session_id,omitempty"`
+	SelectedWorkspaceAccountID string           `json:"selected_workspace_account_id,omitempty"`
+	Notice                     string           `json:"notice,omitempty"`
+	Sessions                   []AccountSession `json:"sessions,omitempty"`
+}
+
+func managementMCPTransport(reader io.ReadCloser, writer io.Writer, cancel context.CancelFunc) mcp.Transport {
+	// Keep the SDK's native IO connection so it still receives the negotiated
+	// session state. Watch the streams underneath it for peer disconnects.
+	return &mcp.IOTransport{
+		Reader: managementMCPReader{ReadCloser: reader, cancel: cancel},
+		Writer: managementMCPWriter{Writer: writer, cancel: cancel},
+	}
+}
+
+type managementMCPReader struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (r managementMCPReader) Read(buffer []byte) (int, error) {
+	n, err := r.ReadCloser.Read(buffer)
+	if err != nil {
+		r.cancel()
+	}
+	return n, err
+}
+
+type managementMCPWriter struct {
+	io.Writer
+	cancel context.CancelFunc
+}
+
+func (w managementMCPWriter) Write(buffer []byte) (int, error) {
+	n, err := w.Writer.Write(buffer)
+	if err != nil {
+		w.cancel()
+	}
+	return n, err
+}
+
+func (managementMCPWriter) Close() error { return nil } // stdout is borrowed
+
 func runManagementMCP(dataDir string) error {
 	service := newManagementService(dataDir)
-	server := newManagementMCPServer(service)
 	config, err := loadOrCreateConfig(filepath.Join(dataDir, "config.json"))
 	if err != nil {
 		config = defaultConfig()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	server := newManagementMCPServer(service, ctx, nil)
 	memoryTriggered := make(chan memorySample, 1)
 	guard := newProcessMemoryGuard(config.MemoryLimitMB, memoryCheckInterval, nil, nil, func(sample memorySample) {
 		appendMemoryGuardLog(dataDir, "mcp", sample, config.MemoryLimitMB)
@@ -77,7 +126,7 @@ func runManagementMCP(dataDir string) error {
 		cancel()
 	})
 	go guard.Run(ctx)
-	err = server.Run(ctx, &mcp.StdioTransport{})
+	err = server.Run(ctx, managementMCPTransport(os.Stdin, os.Stdout, cancel))
 	select {
 	case sample := <-memoryTriggered:
 		showMemoryLimitAlert(sample, config.MemoryLimitMB)
@@ -89,12 +138,12 @@ func runManagementMCP(dataDir string) error {
 	return nil
 }
 
-func newManagementMCPServer(service *managementService) *mcp.Server {
+func newManagementMCPServer(service *managementService, serviceCtx context.Context, options *mcp.ServerOptions) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "codex-auto-retry",
 		Title:   "Codex Auto Retry",
 		Version: appVersion,
-	}, nil)
+	}, options)
 
 	server.AddResource(&mcp.Resource{
 		Meta:        managementResourceMeta(),
@@ -268,10 +317,22 @@ func newManagementMCPServer(service *managementService) *mcp.Server {
 		Title:       "切換 Codex 帳號或工作區 / Switch Codex account or workspace",
 		Description: "透過共用 Codex 後端在個人帳號與商務工作區之間切換。 / Switch between personal and business workspaces through the shared Codex backend.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPointer(true), IdempotentHint: false, OpenWorldHint: boolPointer(true), Title: "切換 Codex 帳號或工作區 / Switch Codex account or workspace"},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input switchAccountSessionInput) (*mcp.CallToolResult, AccountSessionSwitchResult, error) {
-		result, err := service.switchAccountSession(ctx, input.SessionID, input.AccountID)
-		result.Sessions = maskAccountSessions(result.Sessions)
-		return nil, result, err
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input switchAccountSessionInput) (*mcp.CallToolResult, mcpAccountSwitchResult, error) {
+		// The SDK deliberately removes the connection context's cancellation.
+		// Tie the switch directly to transport lifetime and to request cancellation.
+		switchCtx, cancel := context.WithCancel(serviceCtx)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		if ctx.Err() != nil {
+			cancel()
+		}
+		result, err := service.switchAccountSession(switchCtx, input.SessionID, input.AccountID)
+		return nil, mcpAccountSwitchResult{
+			Switched: result.Switched, LoginRequired: result.LoginRequired, AlreadyActive: result.AlreadyActive,
+			ActiveSessionID: result.ActiveSessionID, SelectedWorkspaceAccountID: result.SelectedWorkspaceAccountID,
+			Notice: result.Notice, Sessions: maskAccountSessions(result.Sessions),
+		}, err
 	})
 
 	return server

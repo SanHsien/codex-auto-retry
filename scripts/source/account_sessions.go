@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 )
 
 type AccountWorkspace struct {
-	AccountID string `json:"account_id" jsonschema:"OpenAI account or workspace identifier"`
-	Name      string `json:"name,omitempty" jsonschema:"workspace display name when provided by Codex"`
-	Kind      string `json:"kind,omitempty" jsonschema:"account kind such as personal or workspace"`
-	Active    bool   `json:"active" jsonschema:"whether this workspace is currently selected"`
+	Identifier string `json:"identifier,omitempty" jsonschema:"unique account ID suffix, or full ID for a suffix collision"`
+	AccountID  string `json:"account_id" jsonschema:"OpenAI account or workspace identifier"`
+	Name       string `json:"name,omitempty" jsonschema:"workspace display name when provided by Codex"`
+	Kind       string `json:"kind,omitempty" jsonschema:"account kind such as personal or workspace"`
+	Active     bool   `json:"active" jsonschema:"whether this workspace is currently selected"`
 }
 
 type AccountSession struct {
@@ -34,10 +37,9 @@ type AccountSessionListResult struct {
 }
 
 type AccountSessionSwitchResult struct {
+	AlreadyActive              bool             `json:"already_active,omitempty"`
 	Switched                   bool             `json:"switched" jsonschema:"whether the active account or workspace switched immediately"`
 	LoginRequired              bool             `json:"login_required" jsonschema:"whether browser sign-in is required to complete switching"`
-	LoginID                    string           `json:"login_id,omitempty" jsonschema:"pending login identifier when browser sign-in is required"`
-	AuthURL                    string           `json:"auth_url,omitempty" jsonschema:"HTTPS browser sign-in URL when browser sign-in is required"`
 	ActiveSessionID            string           `json:"active_session_id,omitempty" jsonschema:"active Codex session identifier after switching"`
 	SelectedWorkspaceAccountID string           `json:"selected_workspace_account_id,omitempty" jsonschema:"active workspace account identifier after switching"`
 	Notice                     string           `json:"notice,omitempty" jsonschema:"human-readable switch outcome"`
@@ -45,6 +47,7 @@ type AccountSessionSwitchResult struct {
 }
 
 type accountWorkspaceChoice struct {
+	Identifier  string
 	SessionID   string
 	AccountID   string
 	Kind        string
@@ -74,11 +77,9 @@ type rawAccountSessionListResponse struct {
 	Sessions        []rawAccountSession `json:"sessions"`
 }
 
-type rawAccountSessionSwitchResponse struct {
-	ActiveSessionID string              `json:"activeSessionId"`
-	Sessions        []rawAccountSession `json:"sessions"`
-	LoginID         string              `json:"loginId"`
-	AuthURL         string              `json:"authUrl"`
+type rawAccountLoginResponse struct {
+	LoginID string          `json:"loginId"`
+	AuthURL json.RawMessage `json:"authUrl"`
 }
 
 func sharedAppServerEndpoint(port int) (string, error) {
@@ -91,23 +92,23 @@ func sharedAppServerEndpoint(port int) (string, error) {
 func decodeAccountSessionList(raw rawAccountSessionListResponse) AccountSessionListResult {
 	sessions := make([]AccountSession, 0, len(raw.Sessions))
 	for _, s := range raw.Sessions {
-		selectedID := strings.TrimSpace(derefString(s.SelectedWorkspaceAccountID))
+		selectedID := derefString(s.SelectedWorkspaceAccountID)
 		activeSession := s.IsActive || (raw.ActiveSessionID != "" && s.SessionID == raw.ActiveSessionID)
 		workspaces := make([]AccountWorkspace, 0, len(s.Workspaces))
 		for _, ws := range s.Workspaces {
-			accountID := strings.TrimSpace(ws.AccountID)
+			accountID := ws.AccountID
 			if accountID == "" {
 				continue
 			}
 			workspaces = append(workspaces, AccountWorkspace{
 				AccountID: accountID,
 				Name:      strings.TrimSpace(derefString(ws.Name)),
-				Kind:      strings.TrimSpace(derefString(ws.Kind)),
+				Kind:      derefString(ws.Kind),
 				Active:    activeSession && selectedID != "" && accountID == selectedID,
 			})
 		}
 		sessions = append(sessions, AccountSession{
-			SessionID:                  strings.TrimSpace(s.SessionID),
+			SessionID:                  s.SessionID,
 			Email:                      strings.TrimSpace(derefString(s.Email)),
 			DisplayName:                strings.TrimSpace(derefString(s.DisplayName)),
 			Active:                     activeSession,
@@ -117,13 +118,17 @@ func decodeAccountSessionList(raw rawAccountSessionListResponse) AccountSessionL
 	}
 	return AccountSessionListResult{
 		Available:       true,
-		ActiveSessionID: strings.TrimSpace(raw.ActiveSessionID),
+		ActiveSessionID: raw.ActiveSessionID,
 		Sessions:        sessions,
 	}
 }
 
-func listAccountSessionsRPC(ctx context.Context, endpoint string, refresh bool) (AccountSessionListResult, error) {
-	client, err := dialAppServerRPC(ctx, endpoint)
+func listAccountSessionsRPC(ctx context.Context, endpoint string, refresh bool, verifiers ...func(net.Conn) error) (AccountSessionListResult, error) {
+	var verify func(net.Conn) error
+	if len(verifiers) > 0 {
+		verify = verifiers[0]
+	}
+	client, err := dialAppServerRPCVerified(ctx, endpoint, verify)
 	if err != nil {
 		return AccountSessionListResult{Available: false, Reason: "shared_app_server_unreachable", Sessions: []AccountSession{}}, err
 	}
@@ -137,15 +142,36 @@ func listAccountSessionsRPC(ctx context.Context, endpoint string, refresh bool) 
 	return decodeAccountSessionList(raw), nil
 }
 
-func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID string) (AccountSessionSwitchResult, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	accountID = strings.TrimSpace(accountID)
-	if sessionID == "" || accountID == "" {
-		return AccountSessionSwitchResult{}, errors.New("session_id and account_id are required")
+type accountSwitchRPCOptions struct {
+	prepare context.Context
+	open    func(string) error
+	verify  func(net.Conn) error
+}
+
+const accountSwitchRPCTimeout = 75 * time.Second
+const accountLoginCancelTimeout = 5 * time.Second
+
+var errAccountSwitchUnconfirmed = accountSwitchError("無法確認切換結果；Codex 可能仍有未完成的登入，請在 Codex 檢查", "Switch outcome unconfirmed; Codex may still have an unfinished login, check in Codex")
+var errAccountSwitchNotSent = accountSwitchError("中止準備，未送出切換請求", "Preparation stopped; switch request not sent")
+
+func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID string, options ...accountSwitchRPCOptions) (AccountSessionSwitchResult, error) {
+	if !validAccountID(sessionID) || !validAccountID(accountID) {
+		return AccountSessionSwitchResult{}, accountSwitchError("目標 ID 無效，未切換", "Invalid target ID; not switched")
 	}
-	client, err := dialAppServerRPC(ctx, endpoint)
+	prepCtx, prepCancel := context.WithTimeout(ctx, accountListTimeout)
+	defer prepCancel()
+	var verify func(net.Conn) error
+	var open func(string) error
+	if len(options) > 0 {
+		verify = options[0].verify
+		open = options[0].open
+		if options[0].prepare != nil {
+			prepCtx = options[0].prepare
+		}
+	}
+	client, err := dialAppServerRPCVerified(prepCtx, endpoint, verify)
 	if err != nil {
-		return AccountSessionSwitchResult{}, err
+		return AccountSessionSwitchResult{}, errAccountSwitchNotSent
 	}
 	defer func() { _ = client.Close() }()
 
@@ -155,30 +181,46 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 		"accountId":         accountID,
 		"allowBrowserLogin": true,
 	}
-	if err := client.Call(ctx, "accountSession/switch", params, &rawBytes); err != nil {
-		return AccountSessionSwitchResult{}, err
-	}
-	var parsed rawAccountSessionSwitchResponse
-	if len(rawBytes) > 0 && string(rawBytes) != "null" {
-		if err := json.Unmarshal(rawBytes, &parsed); err != nil {
-			return AccountSessionSwitchResult{}, fmt.Errorf("decode accountSession/switch result: %w", err)
+	// Preparation follows the caller. Once sending begins, wait independently:
+	// an interrupted caller cannot safely infer that the switch did not happen.
+	rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountSwitchRPCTimeout)
+	defer cancel()
+	started := false
+	if err := client.callWithLimit(rpcCtx, "accountSession/switch", params, &rawBytes, accountSwitchRPCTimeout, func() error {
+		if err := prepCtx.Err(); err != nil {
+			return err
 		}
-	}
-	if strings.TrimSpace(parsed.AuthURL) != "" {
-		if !isSafeExternalAuthURL(parsed.AuthURL) {
-			return AccountSessionSwitchResult{}, errors.New("登入網址不安全，請在 Codex 檢查 / Unsafe sign-in URL; check in Codex")
+		started = true // A write error can still mean the peer received the request.
+		return nil
+	}); err != nil {
+		if !started {
+			return AccountSessionSwitchResult{}, errAccountSwitchNotSent
 		}
-		return AccountSessionSwitchResult{
-			Switched:      false,
-			LoginRequired: true,
-			LoginID:       strings.TrimSpace(parsed.LoginID),
-			AuthURL:       strings.TrimSpace(parsed.AuthURL),
-		}, nil
+		return AccountSessionSwitchResult{}, errAccountSwitchUnconfirmed
 	}
-	decoded := decodeAccountSessionList(rawAccountSessionListResponse{
-		ActiveSessionID: parsed.ActiveSessionID,
-		Sessions:        parsed.Sessions,
-	})
+	// Decode the login fields independently so malformed session metadata
+	// cannot prevent cancellation of a login with a valid ID.
+	var login rawAccountLoginResponse
+	if json.Unmarshal(rawBytes, &login) != nil {
+		return AccountSessionSwitchResult{}, errAccountSwitchUnconfirmed
+	}
+	if len(login.AuthURL) != 0 || login.LoginID != "" {
+		var authURL string
+		if login.LoginID == "" || ctx.Err() != nil || json.Unmarshal(login.AuthURL, &authURL) != nil || !isSafeExternalAuthURL(authURL) ||
+			open == nil || open(authURL) != nil || ctx.Err() != nil {
+			return AccountSessionSwitchResult{}, cancelAbandonedAccountLogin(client, login.LoginID)
+		}
+		return AccountSessionSwitchResult{LoginRequired: true}, nil
+	}
+
+	var parsed rawAccountSessionListResponse
+	if json.Unmarshal(rawBytes, &parsed) != nil {
+		return AccountSessionSwitchResult{}, errAccountSwitchUnconfirmed
+	}
+	decoded, err := prepareAccountTargets(decodeAccountSessionList(parsed))
+	if err != nil {
+		return AccountSessionSwitchResult{}, errAccountSwitchUnconfirmed
+	}
 	selectedID := ""
 	confirmed := false
 	for _, s := range decoded.Sessions {
@@ -203,9 +245,20 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 
 func flattenAccountWorkspaceChoices(result AccountSessionListResult) []accountWorkspaceChoice {
 	choices := make([]accountWorkspaceChoice, 0)
+	suffixes := map[string]int{}
 	for _, s := range result.Sessions {
 		for _, ws := range s.Workspaces {
+			suffixes[accountIDSuffix(ws.AccountID)]++
+		}
+	}
+	for _, s := range result.Sessions {
+		for _, ws := range s.Workspaces {
+			identifier := accountIDSuffix(ws.AccountID)
+			if suffixes[identifier] > 1 {
+				identifier = ws.AccountID
+			}
 			choices = append(choices, accountWorkspaceChoice{
+				Identifier:  identifier,
 				SessionID:   s.SessionID,
 				AccountID:   ws.AccountID,
 				Kind:        ws.Kind,
@@ -219,29 +272,73 @@ func flattenAccountWorkspaceChoices(result AccountSessionListResult) []accountWo
 	return choices
 }
 
-func formatWorkspaceLabel(choice accountWorkspaceChoice, lang string, multipleSessions bool) string {
-	choice.Name = safeAccountLabel(choice.Name)
-	choice.Email = safeAccountLabel(choice.Email)
-	choice.AccountID = safeAccountLabel(choice.AccountID)
-	L := func(zh, en string) string { return text(lang, zh, en) }
-	kind := strings.ToLower(strings.TrimSpace(choice.Kind))
-	var label string
-	switch {
-	case kind == "personal":
-		label = L("個人帳號", "Personal")
-	case choice.Name != "":
-		label = L("商務工作區：", "Workspace: ") + choice.Name
-	default:
-		shortID := choice.AccountID
-		if len(shortID) > 8 {
-			shortID = shortID[:8]
+func accountIDSuffix(id string) string {
+	if len(id) > 12 {
+		return id[len(id)-12:]
+	}
+	return id
+}
+func accountTrustedKind(kind string) string {
+	if kind == "personal" || kind == "workspace" {
+		return kind
+	}
+	return "unknown"
+}
+func accountIdentity(choice accountWorkspaceChoice) string {
+	for _, v := range []string{choice.Email, choice.DisplayName, choice.SessionID} {
+		if v = safeAccountLabel(v); v != "" {
+			return v
 		}
-		label = L("工作區 ", "Workspace ") + shortID
 	}
-	if multipleSessions && choice.Email != "" {
-		label += " (" + choice.Email + ")"
+	return ""
+}
+func accountTargetLabel(choice accountWorkspaceChoice) string {
+	id := choice.Identifier
+	if id == "" {
+		id = accountIDSuffix(choice.AccountID)
 	}
-	return label
+	name := safeAccountLabel(choice.Name)
+	if name == "" {
+		name = safeAccountLabel(choice.AccountID)
+	}
+	return fmt.Sprintf("帳號 / Account: \"%s\"\n工作區 / Workspace: \"%s\"\n類型 / Type: %s\nID: %s", accountIdentity(choice), name, accountTrustedKind(choice.Kind), id)
+}
+func formatWorkspaceLabel(choice accountWorkspaceChoice) string {
+	return strings.NewReplacer("\n", " | ", "&", "&&").Replace(accountTargetLabel(choice))
+}
+func validAccountID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+func prepareAccountTargets(result AccountSessionListResult) (AccountSessionListResult, error) {
+	labels := map[string]bool{}
+	pairs := map[[2]string]bool{}
+	identifiers := map[string]string{}
+	for _, c := range flattenAccountWorkspaceChoices(result) {
+		if !validAccountID(c.SessionID) || !validAccountID(c.AccountID) {
+			return AccountSessionListResult{}, accountSwitchError("目標 ID 無效，未切換", "Invalid target ID; not switched")
+		}
+		label := accountTargetLabel(c)
+		pair := [2]string{c.SessionID, c.AccountID}
+		if labels[label] || pairs[pair] {
+			return AccountSessionListResult{}, accountSwitchError("目標無法區分，未切換", "Targets are indistinguishable; not switched")
+		}
+		labels[label], pairs[pair], identifiers[c.AccountID] = true, true, c.Identifier
+	}
+	for i := range result.Sessions {
+		for j := range result.Sessions[i].Workspaces {
+			ws := &result.Sessions[i].Workspaces[j]
+			ws.Identifier = identifiers[ws.AccountID]
+		}
+	}
+	return result, nil
 }
 
 func isSafeExternalAuthURL(raw string) bool {
@@ -263,17 +360,35 @@ func isSafeExternalAuthURL(raw string) bool {
 
 // Keep untrusted identity strings on one short line in native prompts and tray.
 func safeAccountLabel(value string) string {
-	runes := make([]rune, 0, 120)
-	for _, r := range value {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
-			continue
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
 		}
-		if len(runes) == 120 {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || r == 0x3164 || r == 0x115f || r == 0x1160 || r == 0xffa0 || r == 0x2800 {
+			return -1
+		}
+		return r
+	}, value)
+	value = strings.Join(strings.Fields(value), " ")
+	out := []rune{}
+	for _, r := range value {
+		token := []rune{r}
+		switch {
+		case r == '"' || r == '＂':
+			token = []rune{'\\', '"'}
+		case r == '\'' || r == '＇' || r == '‘' || r == '’':
+			token = []rune{'\\', '\''}
+		case unicode.Is(unicode.Pi, r) || unicode.Is(unicode.Pf, r) || strings.ContainsRune("「」『』", r):
+			token = []rune{'\\', '"'}
+		case r == '\\':
+			token = []rune{'\\', '\\'}
+		}
+		if len(out)+len(token) > 64 {
 			break
 		}
-		runes = append(runes, r)
+		out = append(out, token...)
 	}
-	return strings.TrimSpace(string(runes))
+	return strings.TrimSpace(string(out))
 }
 
 // Visibility is advisory; every MCP result is safe even for a noncompliant host.
@@ -286,7 +401,9 @@ func maskAccountSessions(sessions []AccountSession) []AccountSession {
 		session.Workspaces = append([]AccountWorkspace(nil), session.Workspaces...)
 		for j := range session.Workspaces {
 			session.Workspaces[j].Name = fmt.Sprintf("工作區 / Workspace %d", j+1)
-			session.Workspaces[j].Kind = "workspace"
+			if session.Workspaces[j].Kind != "personal" && session.Workspaces[j].Kind != "workspace" {
+				session.Workspaces[j].Kind = ""
+			}
 		}
 		masked[i] = session
 	}
@@ -298,4 +415,21 @@ func derefString(value *string) string {
 		return ""
 	}
 	return *value
+}
+
+// Official CancelLoginAccountParams uses camelCase loginId; status is canceled
+// or notFound. Never include server errors, IDs or URLs in the returned error.
+func cancelAbandonedAccountLogin(client *appServerRPCClient, loginID string) error {
+	if loginID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), accountLoginCancelTimeout)
+		defer cancel()
+		var response struct {
+			Status string `json:"status"`
+		}
+		err := client.Call(ctx, "account/login/cancel", map[string]any{"loginId": loginID}, &response)
+		if err == nil && response.Status == "canceled" {
+			return accountSwitchError("登入已取消；未完成切換，請在 Codex 檢查", "Login cancelled; switch incomplete, check in Codex")
+		}
+	}
+	return accountSwitchError("Codex 可能仍有未完成的登入，請在 Codex 檢查或取消", "Codex may still have an unfinished login; check or cancel in Codex")
 }

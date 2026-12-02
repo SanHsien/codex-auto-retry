@@ -1,34 +1,35 @@
 # 帳號切換安全邊界 / Account switch security boundaries
 
-2026-11-30；R-25，尚未安裝 / not installed。
+R-25 第二輪，尚未安裝或驗證真實主機。 / R-25 round two. Live installation and host acceptance are pending.
 
 ```text
-MCP / panel -> process TryLock -> file lock -> retry state -> owned list
-                                                  -> exact pair -> Windows Yes/No/Cancel
-tray click -> process TryLock -> file lock -> retry state -> owned list -> exact pair
-             -> retry + config recheck -> fresh hash + process + listener ownership
-             -> switch RPC -> proven active target / local browser / unconfirmed
+panel / MCP -> Windows OK or Cancel (30 s) -> verified target
+tray click -------------------------------> verified target
+             retry checks -> fresh ownership -> check the connected socket
+             -> send once -> verify result / open sign-in / cancel abandoned sign-in
 ```
+
+切換會先確認重試狀態、取得目前帳號清單並核對配對，才可能要求確認。確認後重查設定及重試狀態，再重新計算執行檔雜湊，連線前第三次檢查重試。程序內及跨程序排他鎖涵蓋整個操作。共用模式關閉、目標不唯一或已啟用時，都不會送出切換。清單查詢與送出前準備各限 45 秒，切換請求限 75 秒，取消登入另限 5 秒。
+
+Switching checks retries and resolves the exact pair from the current list before requesting confirmation. After approval it rechecks configuration and retries, hashes the executable again and checks retry state a third time before connecting. Process and cross-process locks cover the operation. Disabled mode, an ambiguous target or an already active target sends no switch request. The list and pre-send preparation each have a 45-second budget. The switch call has 75 seconds and login cancellation has its own 5-second budget.
+
+- **程序與連線 / Process and connection.** 帳號路徑從同一個 Win32 程序 handle 讀路徑、建立時間與命令列，核對 `app-server` 和精確的 `--listen`。監聽表若有其他 PID 使用同一埠就拒絕，並在送出帳號指令前核對已連線 socket 的伺服器端 PID。 / The account path reads image path, creation time and command line from the same Win32 process handle. It checks the exact subcommand and listen endpoint, rejects a competing listener on the port and checks the connected socket's server PID before account RPCs.
+- **確認與目標 / Confirmation and target.** Windows 確認在接收輸入的同一執行緒桌面顯示。預設「取消」，只有 OK 同意。拒絕、取消或逾時後，MCP 會使用共用冷卻檔阻擋新對話框 60 秒。系統匣直接點選免重複確認。視窗分行引用帳號與工作區，固定種類及 ID 末 12 碼，末碼重複時顯示完整 ID。面板和系統匣沿用同一識別碼，面板遮罩名稱。 / The dialog runs on the same thread desktop that receives input. Cancel is the default and OK alone authorizes switching. MCP uses a shared 60-second dialog cooldown after denial, cancellation or timeout. Direct tray clicks are exempt. Confirmation shows quoted account and workspace lines, a fixed type, and the last 12 ID characters or the full ID on suffix collision. The panel and tray use the same identifier. The panel masks names.
+- **重試狀態 / Retry state.** 執行中、等待中、可能自動重開的重試、未處理的指令或無法讀取的佇列都會阻擋。`state.json` 必須可讀且有效。`status.json` 的 `state_write_deferred` 也會阻擋，缺少 `status.json` 時仍可切換。守護程式在放開鎖做慢速查詢前先儲存重試狀態。 / Active, pending, awaiting or potentially reopenable retries and pending or unreadable command queues block switching. `state.json` must be readable and valid. A `state_write_deferred` signal in `status.json` also blocks, and a missing `status.json` is allowed. The daemon saves retry state before releasing its lock for slow probes.
+- **取消與未確認結果 / Cancellation and unknown outcomes.** 送出前遵循呼叫端取消，MCP 斷線也取消。送出後在獨立期限內等結果，絕不自動重送。只把 `https://auth.openai.com` 預設埠交給 Windows 開啟。如果網址缺失、不安全、無法開啟或呼叫端已取消，使用同一連線與登入 ID 取消登入。無法確認取消時會提示使用者到 Codex 檢查。URL 和登入 ID 不進回傳資料、MCP schema 或日誌。 / Before send, cancellation and MCP disconnect stop the operation. After send the reply is awaited with a detached deadline and the request is never retried. Windows opens only `https://auth.openai.com` on the default port. Missing or unsafe URLs, browser handoff failure and caller cancellation trigger a login cancellation on the same connection when an ID is available. If cancellation cannot be confirmed, check in Codex. The URL and login ID stay out of returned data, the MCP schema and logs.
+
+## CI 登錄檔驗證 / CI registry verification
+
+CI 的原生驗收會寫入並清理獨立的 HKCU\Software 測試子鍵。預設測試套件以記憶體替代登錄檔寫入。 / Native CI checks write and clean up an isolated HKCU\Software test subkey. The default suite uses in-memory registry writes.
 
 ## 協定與來源 / Protocol and sources
 
-- [MCP Apps 2026-01-26 specification](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)：`_meta.ui.visibility=["app"]` 隱藏模型工具，但保留同 server app 呼叫；不使用被規格否決的平面 `ui/visibility`。
-- [OpenAI Apps SDK reference](https://developers.openai.com/apps-sdk/reference/)：`openai/visibility="private"` 是相容欄位，`openai/widgetAccessible=true` 保留 app 使用。Visibility 不是授權邊界，server 仍強制原生確認。
-- [Go MCP SDK v1.6.1 protocol.go](https://github.com/modelcontextprotocol/go-sdk/blob/v1.6.1/mcp/protocol.go)：本 repo `go.mod` 版本；`DestructiveHint`、`OpenWorldHint` 是 `*bool`，`IdempotentHint` 是 bool（省略時 false）。切換分別設為 true、true、false。
-- 唯一允許的 auth host：**`auth.openai.com`**。[官方 Codex login server DEFAULT_ISSUER](https://github.com/openai/codex/blob/main/codex-rs/login/src/server.rs) 明列 `https://auth.openai.com`；repo 原有 `TestSwitchAccountSessionRPCBrowserLoginRequired` 也使用此主機。只接受 `https://auth.openai.com` 或明確 `:443`；拒絕 userinfo、非預設埠、尾點、子網域、IP、IDN 與仿冒主機。其他 SSO／政府登入主機未取得證據，一律拒絕，請改由 Codex 登入。
-- [官方 app-server README：Workspace switching (experimental)](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#workspace-switching-experimental) 已記載 `accountSession/list`、`accountSession/switch`、`refreshWorkspaceMetadata`、`allowBrowserLogin`，以及 SSO 的 `loginId`、`authUrl`。因此它們是**有文件的實驗介面**，不是穩定契約；未查詢本機執行中的 Codex 版本或協定。上游明載切換會關閉載入中的 threads，失敗會嘗試回復。
+- MCP 工具限 app 可見，服務端仍強制 Windows 確認。 / The tools are app-only. Windows confirmation is enforced by the server. [MCP Apps specification](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx) · [OpenAI Apps SDK](https://developers.openai.com/apps-sdk/reference/)
+- `accountSession/list` 和 `accountSession/switch` 是上游實驗 RPC。`account/login/cancel` 接受 `{ "loginId": "…" }`，回 `status: "canceled"` 才確認成功。 / The account session RPCs are experimental. Login cancellation uses `loginId` and is confirmed only by `status: "canceled"`. [Official app-server workspace switching](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#workspace-switching-experimental) · [Official cancel request and response types](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L2511-L2548)
+- 上游瀏覽器登入等待時間可達 10 分鐘。 / Upstream browser sign-in can wait up to 10 minutes. [Official account processor](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/request_processors/account_processor.rs) · [Official login issuer](https://github.com/openai/codex/blob/main/codex-rs/login/src/server.rs)
 
-Sources checked 2026-11-30. These links describe metadata and protocol, not evidence of compatibility with the owner's installed server.
+## 剩餘風險 / Remaining risks
 
-## 邊界與限制 / Boundaries and limitations
+確認對話框無法防止已控制 shell 或桌面的模型。守護程式與切換沒有共用交易鎖。最後一次狀態檢查後，仍可能新增指令、排程或派送重試；狀態與狀態訊號也可能同時寫入失敗。連線驗證是當下的作業系統快照。斷線或逾時後，Codex 可能已切換或正等待登入。外部登入期間不持有切換鎖。實驗 RPC 與已安裝主機的相容性仍待驗收。
 
-- `ValidateOwned` 會呼叫 `adoptSharedServerState` 改寫版本，並 probe；切換改用 `validateAccountOwnership`，只讀 state、home、endpoint、執行檔雜湊、程序身分與監聽 socket PID，不會 Ensure、採用、遷移或變更環境。清單沿用 R-24 快取；切換連線前重新讀取雜湊。
-- Windows 確認使用同步 `MessageBoxTimeoutW`，Yes/No/Cancel、預設 No；原生 timeout 銷毀視窗，不做無界 fallback 或背景視窗。取消中的呼叫可能等到視窗關閉或最多 30 秒才返回，但取消後即使按 Yes 也不送 switch RPC。無互動桌面或 API 失敗一律拒絕。
-- 目標標籤來自目前清單，每個欄位最多 120 Unicode 字元，移除控制、格式（含雙向控制）及行／段分隔字元。面板透過 `textContent` 顯示文字，MCP 身分以遮罩及編號顯示；登入 URL／ID 不回傳也不記錄。
-- 程序內使用單一 TryLock；tray 與 MCP 以同一資料目錄的排他檔案鎖互斥，第二個請求立即拒絕，不排隊。鎖涵蓋確認、RPC 與開啟瀏覽器，所有返回路徑都釋放。
-- 直接讀取完整 `state.json`，不依心跳新鮮度隱藏工作；pending、awaiting（含 starting/running）與 goal-stop 皆阻擋。不存在、損壞、null 或不支援版本一律拒絕。確認後重查，未改重試排程器。
-- **剩餘競態**：state 最後檢查後，daemon 仍可能新增／派送重試；daemon 不持有切換鎖。ownership 檢查與 WebSocket 連線之間也有作業系統狀態變更窗口。這不是跨程序原子身分交易；不能宣稱競態完全消除。
-- 瀏覽器登入是待完成狀態，單次 switch 不宣稱成功；使用者須在 Codex 確認。鎖不會跨越整段外部登入流程。
-- 本輪只跑工作樹隔離測試與建置：沒有安裝、重啟、查詢正式服務、正式 app-server、Desktop，亦未讀取真實憑證／session。兩支既有 live Go probes 改為 skip；它們不算 live 驗收通過。測試登錄存取改為記憶體替身，預設 home、資料目錄與快取置於工作樹內。
-
-The retry scheduler and external browser login are not transactional with switching. Live installation and Desktop/MCP host acceptance remain separate from these isolated checks.
+The dialog does not protect against a model that already controls the shell or desktop. The retry scheduler and switch do not share a transaction lock. A command or retry can be queued or dispatched after the final state check, and both state and its status signal can fail to write. Connection verification reflects an OS snapshot. Codex may already have switched or may still be waiting for login after a disconnect or deadline. The lock is released during external sign-in. Compatibility with the installed host remains unverified.

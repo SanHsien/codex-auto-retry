@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +41,12 @@ func accountFixture() map[string]any {
 	}}}
 }
 
+func inactiveAccountFixture() map[string]any {
+	fixture := accountFixture()
+	fixture["sessions"].([]any)[0].(map[string]any)["selectedWorkspaceAccountId"] = "other"
+	return fixture
+}
+
 type accountRPCCalls struct {
 	atomic.Int32
 	lists atomic.Int32
@@ -56,6 +64,7 @@ func isolatedAccountService(t *testing.T) (*managementService, *accountRPCCalls)
 		}
 		if method == "accountSession/list" {
 			calls.lists.Add(1)
+			return inactiveAccountFixture(), nil
 		}
 		return accountFixture(), nil
 	})
@@ -69,9 +78,9 @@ func isolatedAccountService(t *testing.T) (*managementService, *accountRPCCalls)
 	if err := writeJSONAtomic(m.statePath, newRuntimeState()); err != nil {
 		t.Fatal(err)
 	}
-	m.accountHooks.owned = func(context.Context, Config, bool) error { return nil }
+	m.accountHooks.owned = func(context.Context, Config, bool) (func(net.Conn) error, error) { return nil, nil }
 	m.accountHooks.confirm = func(context.Context, string) (bool, error) { return true, nil }
-	m.accountHooks.open = func(string) error { t.Fatal("unexpected browser"); return nil }
+	m.accountHooks.open = func(string) error { t.Error("unexpected browser"); return errors.New("unexpected browser") }
 	return m, calls
 }
 
@@ -80,12 +89,13 @@ func TestMCPSwitchAlwaysConfirms(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, calls := isolatedAccountService(t)
 			dialogs := 0
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			m.accountHooks.confirm = func(c context.Context, label string) (bool, error) {
 				dialogs++
-				if !strings.Contains(label, "owner@example.com") || !strings.Contains(label, "Trusted workspace") || strings.ContainsAny(label, "\n\r\u202e") {
-					t.Fatal("untrusted dialog label")
+				if !strings.Contains(label, "owner@example.com") || !strings.Contains(label, "Trusted workspace") || strings.ContainsAny(label, "\r\u202e") {
+					t.Error("untrusted dialog label")
+					return false, errors.New("untrusted label")
 				}
 				switch name {
 				case "decline", "no_bypass":
@@ -127,11 +137,15 @@ func TestMCPSwitchAlwaysConfirms(t *testing.T) {
 	}
 }
 
-func accountMCPSession(t *testing.T, m *managementService) *mcp.ClientSession {
+func accountMCPSession(t *testing.T, m *managementService, options ...*mcp.ServerOptions) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
 	a, b := mcp.NewInMemoryTransports()
-	server, err := newManagementMCPServer(m).Connect(ctx, b, nil)
+	var selected *mcp.ServerOptions
+	if len(options) != 0 {
+		selected = options[0]
+	}
+	server, err := newManagementMCPServer(m, ctx, selected).Connect(ctx, b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +159,8 @@ func accountMCPSession(t *testing.T, m *managementService) *mcp.ClientSession {
 }
 
 func TestAccountMCPMetadataAndPrivacy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	m, _ := isolatedAccountService(t)
 	session := accountMCPSession(t, m)
 	tools, err := session.ListTools(context.Background(), nil)
@@ -164,6 +180,12 @@ func TestAccountMCPMetadataAndPrivacy(t *testing.T) {
 		if tool.Name == "switch_account_session" && (tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint || tool.Annotations.IdempotentHint || tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint) {
 			t.Fatal("unsafe annotations")
 		}
+		if tool.Name == "switch_account_session" {
+			schema, _ := json.Marshal(tool.OutputSchema)
+			if strings.Contains(string(schema), "auth_url") || strings.Contains(string(schema), "login_id") {
+				t.Error("MCP schema advertises login secrets")
+			}
+		}
 	}
 	if found != 2 {
 		t.Fatal("account tools missing")
@@ -173,7 +195,7 @@ func TestAccountMCPMetadataAndPrivacy(t *testing.T) {
 		if name == "switch_account_session" {
 			args = map[string]any{"session_id": "user-1", "account_id": "acct-biz"}
 		}
-		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,15 +217,15 @@ func TestSwitchServiceGuards(t *testing.T) {
 			m, calls := isolatedAccountService(t)
 			dialogs := 0
 			checks := 0
-			m.accountHooks.owned = func(_ context.Context, _ Config, fresh bool) error {
+			m.accountHooks.owned = func(_ context.Context, _ Config, fresh bool) (func(net.Conn) error, error) {
 				checks++
 				if checks == 1 && fresh {
 					t.Fatal("list should use cached hash")
 				}
 				if name == "ownership_before" || name == "tray_ownership" || (name == "ownership_after" && fresh) {
-					return errors.New("private-owner-error")
+					return nil, errors.New("private-owner-error")
 				}
-				return nil
+				return nil, nil
 			}
 			writeRetry := func(kind string) {
 				st := newRuntimeState()
@@ -289,7 +311,7 @@ func TestSwitchServiceGuards(t *testing.T) {
 
 func TestListRefusesUnownedEndpoint(t *testing.T) {
 	m, calls := isolatedAccountService(t)
-	m.accountHooks.owned = func(context.Context, Config, bool) error { return errors.New("no owner") }
+	m.accountHooks.owned = func(context.Context, Config, bool) (func(net.Conn) error, error) { return nil, errors.New("no owner") }
 	res, err := m.listAccountSessions(context.Background(), true)
 	if err == nil || res.Available || len(res.Sessions) > 0 || calls.Load() != 0 || calls.lists.Load() != 0 {
 		t.Fatal("unowned list permitted")
@@ -357,14 +379,16 @@ func TestSwitchConfirmationUsesReadableFallbacks(t *testing.T) {
 	session["email"] = "\u202e\n"
 	session["displayName"] = "\x00"
 	session["workspaces"].([]any)[0].(map[string]any)["name"] = "\u2066\n"
+	inactiveFixture := map[string]any{"sessions": []any{map[string]any{"sessionId": "user-1", "email": session["email"], "displayName": session["displayName"], "workspaces": session["workspaces"]}}}
 	endpoint := startMockAccountAppServer(t, func(method string, _ map[string]any) (any, *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}) {
 		if method == "accountSession/switch" {
 			calls.Add(1)
+			return fixture, nil
 		}
-		return fixture, nil
+		return inactiveFixture, nil
 	})
 	cfg, _ := loadOrCreateConfig(m.configPath)
 	cfg.SharedAppServerPort, _ = strconv.Atoi(strings.TrimPrefix(endpoint, "ws://127.0.0.1:"))
@@ -391,27 +415,27 @@ func TestAccountOwnershipReadOnlyAndHashPolicy(t *testing.T) {
 	path := filepath.Join(dir, "shared-server.json")
 	_ = writeJSONAtomic(path, state)
 	before, _ := os.ReadFile(path)
-	savedProcess, savedListener, savedHash := accountProcessOwned, accountListenerOwned, hashExecutableFile
+	savedProcess, savedListener, savedHash := accountProcessOwned, accountListenerOwned, hashAccountExecutableFile
 	t.Cleanup(func() {
 		accountProcessOwned = savedProcess
 		accountListenerOwned = savedListener
-		hashExecutableFile = savedHash
+		hashAccountExecutableFile = savedHash
 		resetExecutableHashCache()
 	})
 	accountProcessOwned = func(context.Context, *sharedServerManager, sharedServerState) bool { return true }
 	accountListenerOwned = func(sharedServerState) bool { return true }
 	reads := 0
-	hashExecutableFile = func(f *os.File) string { reads++; return savedHash(f) }
+	hashAccountExecutableFile = func(ctx context.Context, f *os.File) string { reads++; return savedHash(ctx, f) }
 	resetExecutableHashCache()
 	for i := 0; i < 3; i++ {
-		if err := manager.validateAccountOwnership(context.Background(), false); err != nil {
+		if _, err := manager.accountOwnership(context.Background(), false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if reads != 1 {
 		t.Fatalf("frequent list hash reads=%d", reads)
 	}
-	if err := manager.validateAccountOwnership(context.Background(), true); err != nil {
+	if _, err := manager.accountOwnership(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if reads != 2 {
@@ -439,7 +463,7 @@ func TestAccountOwnershipReadOnlyAndHashPolicy(t *testing.T) {
 				accountListenerOwned = func(sharedServerState) bool { return false }
 			}
 			_ = writeJSONAtomic(path, bad)
-			if err := manager.validateAccountOwnership(context.Background(), false); err == nil {
+			if _, err := manager.accountOwnership(context.Background(), false); err == nil {
 				t.Fatal("invalid ownership accepted")
 			}
 			accountProcessOwned = func(context.Context, *sharedServerManager, sharedServerState) bool { return true }
@@ -515,7 +539,7 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 				Message string `json:"message"`
 			}) {
 				if method == "accountSession/list" {
-					return accountFixture(), nil
+					return inactiveAccountFixture(), nil
 				}
 				return map[string]any{"loginId": "private-login", "authUrl": target}, nil
 			})
@@ -525,12 +549,21 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 			m.accountHooks.open = func(url string) error {
 				opened++
 				if url != target {
-					t.Fatal("wrong URL")
+					t.Error("wrong URL")
+					return errors.New("wrong URL")
 				}
 				return nil
 			}
-			session := accountMCPSession(t, m)
-			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "switch_account_session", Arguments: map[string]any{"session_id": "user-1", "account_id": "acct-biz"}})
+			logFile, err := os.Create(filepath.Join(t.TempDir(), "mcp.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer logFile.Close()
+			logger := slog.New(slog.NewTextHandler(logFile, nil))
+			session := accountMCPSession(t, m, &mcp.ServerOptions{Logger: logger})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "switch_account_session", Arguments: map[string]any{"session_id": "user-1", "account_id": "acct-biz"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -547,18 +580,10 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 			} else if opened != 0 || !result.IsError {
 				t.Fatal("unsafe URL not blocked")
 			}
-			_ = filepath.WalkDir(m.dataDir, func(path string, d os.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if !d.IsDir() && strings.HasSuffix(path, ".log") {
-					data, _ := os.ReadFile(path)
-					if strings.Contains(string(data), "private-") {
-						t.Fatal("log leaked secret")
-					}
-				}
-				return nil
-			})
+			data, err := os.ReadFile(logFile.Name())
+			if err != nil || !strings.Contains(string(data), "server session connected") || strings.Contains(string(data), "private-") {
+				t.Fatal("logger did not capture SDK output or leaked secrets")
+			}
 		})
 	}
 }
@@ -577,9 +602,93 @@ func TestSwitchResponseRequiresEvidence(t *testing.T) {
 				return response, nil
 			})
 			got, _ := switchAccountSessionRPC(context.Background(), endpoint, "user-1", "acct-biz")
-			if got.Switched || (got.AuthURL != "" && !isSafeExternalAuthURL(got.AuthURL)) {
+			if got.Switched || got.LoginRequired {
 				t.Fatal("unproven success or unsafe URL")
 			}
 		})
+	}
+}
+
+func TestTrayAlreadyActiveDoesNotSendSwitch(t *testing.T) {
+	m, _ := isolatedAccountService(t)
+	var calls atomic.Int32
+	endpoint := startMockAccountAppServer(t, func(method string, _ map[string]any) (any, *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}) {
+		if method == "accountSession/switch" {
+			calls.Add(1)
+		}
+		return accountFixture(), nil
+	})
+	cfg, _ := loadOrCreateConfig(m.configPath)
+	cfg.SharedAppServerPort, _ = strconv.Atoi(strings.TrimPrefix(endpoint, "ws://127.0.0.1:"))
+	if err := writeJSONAtomic(m.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	result, err := m.switchAccountSessionFromTray(context.Background(), "user-1", "acct-biz")
+	if err != nil || calls.Load() != 0 || !strings.Contains(result.Notice, "already active") {
+		t.Fatalf("active target sent a switch or did not report its state: calls=%d err=%v", calls.Load(), err)
+	}
+	label := formatWorkspaceLabel(accountWorkspaceChoice{Name: "A&B", AccountID: "acct-biz"})
+	if !strings.Contains(label, "A&&B") {
+		t.Error("tray name still has a mnemonic marker")
+	}
+}
+
+func TestMCPDisconnectRejectsLateApproval(t *testing.T) {
+	m, calls := isolatedAccountService(t)
+	entered, disconnected, approve := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	m.accountHooks.confirm = func(ctx context.Context, _ string) (bool, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			close(disconnected)
+		case <-approve:
+		}
+		return true, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	clientTransport := &mcp.IOTransport{Reader: clientConn, Writer: clientConn}
+	serverCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	server := newManagementMCPServer(m, serverCtx, nil)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- server.Run(serverCtx, managementMCPTransport(serverConn, serverConn, stop))
+	}()
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	go func() {
+		_, _ = client.CallTool(ctx, &mcp.CallToolParams{Name: "switch_account_session", Arguments: map[string]any{"session_id": "user-1", "account_id": "acct-biz"}})
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("confirmation was never reached")
+	}
+	if err := clientConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(500 * time.Millisecond):
+		t.Error("MCP disconnect did not cancel approval context")
+	}
+	close(approve)
+	select {
+	case <-ended:
+	case <-ctx.Done():
+		t.Fatal("server did not finish")
+	}
+	if calls.Load() != 0 {
+		t.Error("late approval sent switch")
 	}
 }

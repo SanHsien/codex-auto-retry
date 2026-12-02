@@ -99,6 +99,7 @@ type ToolResult = {
 };
 
 type AccountWorkspace = {
+  identifier?: string;
   account_id: string;
   name?: string;
   kind?: string;
@@ -122,6 +123,7 @@ type AccountSessionListResult = {
 };
 
 type AccountSessionSwitchResult = {
+  already_active?: boolean;
   switched: boolean;
   login_required: boolean;
   notice?: string;
@@ -182,6 +184,7 @@ let statusPollInFlight = false;
 let accountSessions: AccountSessionListResult | null = null;
 let accountSessionsLoaded = false;
 let accountSessionsLoading = false;
+let accountSessionsGeneration = 0;
 // The interface language comes from the shared ui-language.json preference,
 // reported in every snapshot. Traditional Chinese is the default.
 let language: "zh" | "en" = "zh";
@@ -295,20 +298,17 @@ function render(next: ManagementSnapshot): void {
   } else {
     accountSessions = null;
     accountSessionsLoaded = false;
+    accountSessionsGeneration++;
   }
   if (next.notice) showNotice(next.notice, false);
   refreshIcons();
 }
 
 function formatWorkspaceButtonLabel(session: AccountSession, ws: AccountWorkspace, multipleSessions: boolean): string {
-  const kind = (ws.kind ?? "").toLowerCase();
-  let label = kind === "personal"
-    ? L("個人帳號", "Personal")
-    : ws.name
-      ? L("商務工作區：", "Workspace: ") + ws.name
-      : L("工作區 ", "Workspace ") + ws.account_id.slice(0, 8);
-  if (multipleSessions) label += ` (${session.display_name || session.email || session.session_id.slice(0, 8)})`;
-  return label;
+  const kind = ws.kind === "personal" ? L("個人", "Personal")
+    : ws.kind === "workspace" ? L("工作區", "Workspace") : L("未知", "Unknown");
+  const label = `${kind} · ${ws.name || kind} · ${ws.identifier ?? ws.account_id.slice(-12)}`;
+  return multipleSessions ? `${label} (${session.display_name || session.email || session.session_id})` : label;
 }
 
 function renderAccountSessions(): void {
@@ -343,11 +343,15 @@ function renderAccountSessions(): void {
 
 async function loadAccountSessions(showError: boolean): Promise<void> {
   if (!app || accountSessionsLoading) return;
+  const generation = accountSessionsGeneration;
   accountSessionsLoading = true;
+  accountSessionsLoaded = true; // One attempt per enable; failures require manual refresh.
+  accountSessions = null;
   elements.accountRefreshButton.disabled = true;
   renderAccountSessions();
   try {
-    const result = (await app.callServerTool({ name: "list_account_sessions", arguments: {} })) as ToolResult;
+    const result = (await app.callServerTool({ name: "list_account_sessions", arguments: {} }, { timeout: 50_000 })) as ToolResult;
+    if (generation !== accountSessionsGeneration) return;
     const candidate = result.structuredContent as Partial<AccountSessionListResult> | undefined;
     if (candidate && Array.isArray(candidate.sessions)) {
       accountSessions = {
@@ -374,13 +378,15 @@ async function switchAccountWorkspace(sessionId: string, accountId: string, labe
     const result = (await app.callServerTool({
       name: "switch_account_session",
       arguments: { session_id: sessionId, account_id: accountId },
-    })) as ToolResult;
+    }, { timeout: 250_000 })) as ToolResult;
     if (result.isError) {
       throw new Error(result.content?.find((item) => item.text)?.text ?? L("切換失敗", "Switch failed"));
     }
     const payload = result.structuredContent as Partial<AccountSessionSwitchResult> | undefined;
     if (payload?.login_required) {
       showNotice(payload.notice ?? L(`請在瀏覽器完成「${label}」的登入驗證`, `Complete browser sign-in for "${label}"`), false);
+    } else if (payload?.already_active) {
+      showNotice(payload.notice ?? L("指定工作區已啟用", "The requested workspace is already active"), false);
     } else if (payload?.switched === true) {
       if (Array.isArray(payload?.sessions)) {
         accountSessions = { available: true, sessions: payload.sessions };

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -53,11 +54,14 @@ func TestCodexIPCRequestIDsAreDistinct(t *testing.T) {
 }
 
 func TestOfficialIPCProbeAgainstLiveRouterWhenAvailable(t *testing.T) {
-	t.Skip("Live Codex IPC is excluded from the isolated unit suite; use an explicitly authorized live smoke")
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
+		t.Skip("enable native probes on an isolated CI runner")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ready, err := (&windowsOfficialDesktopIPC{}).Available(ctx)
-	if err != nil || !ready {
-		t.Skipf("Codex official IPC router is not running: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Logf("official IPC router available: %v", ready)
 }

@@ -172,6 +172,13 @@ func (d *daemon) tick(ctx context.Context, now time.Time) error {
 	}
 	d.refreshControlsLocked(now)
 	d.expireUnacknowledgedLocked(now)
+	// Publish newly scheduled Pending state before slow probes release the lock.
+	if err := d.persistStateLocked(); err != nil {
+		d.logger.Printf("state save deferred category=state_write")
+		if err := d.writeStatusLocked(true, len(roots)); err != nil {
+			d.logger.Printf("status save deferred category=status_write")
+		}
+	}
 	sharedBackendEnabled := d.config.SharedAppServerEnabled
 	// Acknowledged turns normally finish through rollout events. If a previous
 	// process stopped after task_started, release the mutex while the optional

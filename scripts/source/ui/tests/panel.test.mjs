@@ -151,3 +151,22 @@ for (const emptyQueue of [false, true]) {
     assert.equal(ui.details()[1].open, false);
   });
 }
+
+test("failed account list clears choices and requires manual refresh", async () => {
+  const ui = panel();
+  ui.response({ isError: true });
+  ui.run('accountSessions = {available:true,sessions:[]}; accountSessionsLoaded = false');
+  await ui.run('loadAccountSessions(false)');
+  assert.equal(ui.run('accountSessions'), null);
+  assert.equal(ui.run('accountSessionsLoaded'), true);
+  assert.equal(ui.run('accountSessionsLoading'), false);
+});
+
+test("account list arriving after shared mode was disabled is discarded", async () => {
+  const ui = panel();
+  ui.response({ structuredContent: { available: true, sessions: [] } });
+  const pending = ui.run('loadAccountSessions(false)');
+  ui.run('accountSessionsGeneration++; accountSessions = null');
+  await pending;
+  assert.equal(ui.run('accountSessions'), null);
+});

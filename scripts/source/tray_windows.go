@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -32,6 +33,7 @@ const (
 	wmLButtonDblClk    = 0x0203
 	wmRButtonUp        = 0x0205
 	wmAppTray          = 0x8001
+	wmAppTraySnapshot  = 0x8002
 	taskbarCreatedName = "TaskbarCreated"
 
 	nimAdd     = 0
@@ -43,6 +45,7 @@ const (
 	nifInfo    = 0x10
 
 	mfString       = 0x0000
+	mfPopup        = 0x0010
 	mfGrayed       = 0x0001
 	mfChecked      = 0x0008
 	mfSeparator    = 0x0800
@@ -151,7 +154,15 @@ type trayApp struct {
 	settingsOpen        bool
 	taskbarCreated      uint32
 	restoreIconFunc     func()
-	trayAccountChoices  []accountWorkspaceChoice
+	accounts            trayAccountLoader
+	menuSnapshot        ManagementSnapshot
+	snapshotPending     atomic.Bool
+	snapshotUpdate      atomic.Pointer[traySnapshotUpdate]
+}
+
+type traySnapshotUpdate struct {
+	snapshot ManagementSnapshot
+	err      error
 }
 
 func runTray(ctx context.Context, cancel context.CancelFunc, dataDir string, logger *safeLogger) error {
@@ -222,6 +233,11 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	switch message {
 	case wmTimer:
 		app.refresh()
+		return 0
+	case wmAppTraySnapshot:
+		if update := app.snapshotUpdate.Swap(nil); update != nil {
+			app.renderSnapshot(update.snapshot, update.err)
+		}
 		return 0
 	case wmAppTray:
 		switch uint32(lParam) {
@@ -303,13 +319,27 @@ func restoreTrayIcon(add func() bool, remove func(), refresh func()) bool {
 }
 
 func (a *trayApp) refresh() {
+	if !a.snapshotPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		snapshot, err := a.service.snapshot(time.Now().UTC())
+		a.accounts.request(err == nil && snapshot.SharedAppServerEnabled, a.service.listAccountSessions)
+		a.snapshotUpdate.Store(&traySnapshotUpdate{snapshot, err})
+		a.snapshotPending.Store(false)
+		procPostMessage.Call(a.hwnd, wmAppTraySnapshot, 0, 0)
+	}()
+}
+
+func (a *trayApp) renderSnapshot(snapshot ManagementSnapshot, err error) {
 	language := uiLanguage(a.dataDir)
 	L := func(zh, en string) string { return text(language, zh, en) }
-	snapshot, err := a.service.snapshot(time.Now().UTC())
 	if err != nil {
+		a.menuSnapshot = ManagementSnapshot{}
 		a.setTip(L("Codex Auto Retry - 狀態讀取失敗", "Codex Auto Retry - Status unavailable"))
 		return
 	}
+	a.menuSnapshot = snapshot
 	tip := L("Codex Auto Retry - 執行中", "Codex Auto Retry - Running")
 	iconState := "running"
 	if snapshot.ControllerState == "codex_restart_required" {
@@ -472,7 +502,7 @@ func (a *trayApp) notify(title, text string) {
 func (a *trayApp) showMenu() {
 	language := uiLanguage(a.dataDir)
 	L := func(zh, en string) string { return text(language, zh, en) }
-	snapshot, _ := a.service.snapshot(time.Now().UTC())
+	snapshot := a.menuSnapshot
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
 		return
@@ -489,31 +519,26 @@ func (a *trayApp) showMenu() {
 	appendTrayMenu(menu, mfString, menuOpenStartupManager, L("開啟啟動管理員…", "Open startup manager…"))
 	appendTrayMenu(menu, mfString, menuOpenDataDir, L("開啟設定與日誌資料夾", "Open config & log folder"))
 	appendTrayMenu(menu, mfString, menuOpenLogFile, L("檢視執行日誌 (daemon.log)", "View daemon log (daemon.log)"))
-	a.trayAccountChoices = nil
-	if snapshot.SharedAppServerEnabled && snapshot.SharedAppServerPort > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		sessions, err := a.service.listAccountSessions(ctx, true)
-		cancel()
-		if err == nil && sessions.Available {
-			choices := flattenAccountWorkspaceChoices(sessions)
-			if len(choices) > menuAccountSwitchMax {
-				choices = choices[:menuAccountSwitchMax]
+
+	entries, state := a.accounts.menu()
+	accountMenu, _, _ := procCreatePopupMenu.Call()
+	if accountMenu != 0 {
+		if state != "ready" {
+			appendTrayMenu(accountMenu, mfGrayed, 0, state)
+		}
+		for _, entry := range entries {
+			flags := uint32(mfString)
+			if entry.choice.Active {
+				flags |= mfChecked
 			}
-			if len(choices) > 0 {
-				a.trayAccountChoices = choices
-				multipleSessions := len(sessions.Sessions) > 1
-				appendTrayMenu(menu, mfSeparator, 0, "")
-				appendTrayMenu(menu, mfGrayed, 0, L("Codex 帳號 / 工作區", "Codex account / workspace"))
-				for i, choice := range choices {
-					flags := uint32(mfString)
-					if choice.Active {
-						flags |= mfChecked
-					}
-					appendTrayMenu(menu, flags, uint16(menuAccountSwitchBase+i), formatWorkspaceLabel(choice, language, multipleSessions))
-				}
-			}
+			appendTrayMenu(accountMenu, flags, entry.id, formatWorkspaceLabel(entry.choice))
+		}
+		caption, _ := windows.UTF16PtrFromString(L("Codex 帳號／工作區", "Codex account / workspace"))
+		if ok, _, _ := procAppendMenu.Call(menu, mfPopup, accountMenu, uintptr(unsafe.Pointer(caption))); ok == 0 {
+			procDestroyMenu.Call(accountMenu)
 		}
 	}
+
 	appendTrayMenu(menu, mfSeparator, 0, "")
 	pauseText := L("暫停自動重試", "Pause automatic retry")
 	if snapshot.Paused {
@@ -560,11 +585,8 @@ func (a *trayApp) handleCommand(command uint16) {
 		a.cancel()
 		procPostMessage.Call(a.hwnd, wmClose, 0, 0)
 	default:
-		if command >= menuAccountSwitchBase {
-			idx := int(command - menuAccountSwitchBase)
-			if idx >= 0 && idx < len(a.trayAccountChoices) {
-				a.switchAccountChoice(a.trayAccountChoices[idx])
-			}
+		if choice, ok := a.accounts.resolve(command); ok {
+			a.switchAccountChoice(choice)
 		}
 	}
 }
@@ -572,10 +594,9 @@ func (a *trayApp) handleCommand(command uint16) {
 func (a *trayApp) switchAccountChoice(choice accountWorkspaceChoice) {
 	language := uiLanguage(a.dataDir)
 	L := func(zh, en string) string { return text(language, zh, en) }
-	label := formatWorkspaceLabel(choice, language, false)
+	label := strings.ReplaceAll(accountTargetLabel(choice), "\n", " | ")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+		ctx := context.Background()
 		res, err := a.service.switchAccountSessionFromTray(ctx, choice.SessionID, choice.AccountID)
 		if err != nil {
 			a.logger.Printf("account switch failed category=account_switch")
@@ -584,6 +605,10 @@ func (a *trayApp) switchAccountChoice(choice accountWorkspaceChoice) {
 		}
 		if res.LoginRequired {
 			a.notify(L("需要瀏覽器登入", "Browser sign-in required"), fmt.Sprintf(L("請在瀏覽器完成「%s」的登入驗證。", "Complete sign-in for \"%s\" in your browser."), label))
+			return
+		}
+		if res.AlreadyActive {
+			a.notify(L("工作區已啟用", "Workspace already active"), res.Notice)
 			return
 		}
 		if !res.Switched {

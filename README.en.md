@@ -191,11 +191,11 @@ Built with vanilla TypeScript and embedded into the Go MCP binary via Go `embed`
 
 ### Account and workspace switching
 
-Enable shared backend mode, then select a target from the tray's account/workspace submenu or the panel's account section. The panel uses masked identities and numbered labels. Every MCP switch, including panel clicks, requires a bilingual native Windows confirmation showing the full target account and workspace. No is the default; confirmation expires after 30 seconds. A direct tray click needs no second dialog.
+Enable shared backend mode and select a target from the tray submenu or embedded panel. The tray loads in the background. The panel shows masked names, ordinal labels and ID suffixes. Panel switches require a bilingual Windows confirmation with Cancel as the default and a 30-second deadline. Tray clicks are direct actions.
 
-Switching is refused when shared mode is off, ownership cannot be verified, the target pair is absent from the current list, another switch is running, automatic retries are active/awaiting/pending, or retry state cannot be read. Closing, cancelling or timing out the dialog, dialog errors and a noninteractive desktop also refuse the switch. Required browser sign-in opens locally at an allowed host. Success appears only when the response proves the requested account and workspace are active; otherwise check in Codex.
+A retry that may run or an unprocessed command blocks switching. A sent request is never replayed. If browser sign-in cannot be opened or the caller cancels, the switcher attempts to cancel sign-in. Check in Codex when the result is unknown. Switching may close loaded Codex threads, so save your work first.
 
-Switching may close loaded Codex threads. Save work first. A small race remains between the retry check and daemon dispatch; see [security boundaries and sources](docs/ACCOUNT_SWITCH_SECURITY.md).
+The dialog does not protect against a model that already controls the shell or desktop. Live host acceptance remains on the [roadmap](ROADMAP.md). See [Account switch security boundaries](docs/ACCOUNT_SWITCH_SECURITY.md) for the protocol and remaining races.
 
 ### Interface Language (Traditional Chinese / English)
 

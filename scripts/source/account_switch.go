@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,7 +12,7 @@ import (
 )
 
 type accountSwitchHooks struct {
-	owned   func(context.Context, Config, bool) error
+	owned   func(context.Context, Config, bool) (func(net.Conn) error, error)
 	confirm func(context.Context, string) (bool, error)
 	open    func(string) error
 }
@@ -22,8 +23,20 @@ func accountSwitchError(zh, en string) error { return errors.New(zh + " / " + en
 
 func defaultAccountSwitchHooks(dataDir string) accountSwitchHooks {
 	return accountSwitchHooks{
-		owned: func(ctx context.Context, cfg Config, fresh bool) error {
-			return newSharedServerManager(cfg, dataDir, nil).validateAccountOwnership(ctx, fresh)
+		owned: func(ctx context.Context, cfg Config, fresh bool) (func(net.Conn) error, error) {
+			manager := newSharedServerManager(cfg, dataDir, nil)
+			state, err := manager.accountOwnership(ctx, fresh)
+			if err != nil {
+				return nil, err
+			}
+			return func(conn net.Conn) error {
+				current, err := manager.readState()
+				if err != nil || current != state || !nativeAccountProcessOwned(ctx, state) ||
+					!accountOwnsListener(state) || !accountConnectionOwned(state, conn) {
+					return errSharedServerOwnershipUnknown
+				}
+				return ctx.Err()
+			}, nil
 		},
 		confirm: confirmAccountSwitch,
 		open:    openAccountAuthURL,
@@ -44,8 +57,23 @@ func (m *managementService) accountRetriesIdle() error {
 		return accountSwitchError("無法讀取重試狀態，未切換", "Cannot read retry state; not switched")
 	}
 	for _, thread := range state.Threads {
-		if thread.Pending != nil || thread.Awaiting != nil || thread.GoalStop != nil {
+		if thread.Pending != nil || thread.Awaiting != nil || thread.GoalStop != nil ||
+			canReopenTransportRetry(thread, time.Now()) || (thread.Stopped != nil && (thread.Stopped.Reason == "codex_restart_required" || thread.Stopped.Reason == "shared_app_server_disabled")) {
 			return accountSwitchError("仍有執行中或等待中的自動重試，未切換", "Automatic retries are active, awaiting or pending; not switched")
+		}
+	}
+	entries, err := os.ReadDir(m.commandDir)
+	_, statErr := os.Lstat(m.commandDir)
+	if (err != nil && !os.IsNotExist(statErr)) || len(entries) != 0 {
+		return accountSwitchError("仍有未處理指令或無法讀取佇列，未切換", "Unprocessed commands or unreadable queue; not switched")
+	}
+	status, err := os.ReadFile(m.statusPath)
+	if !os.IsNotExist(err) {
+		var signal struct {
+			LastError string `json:"last_error"`
+		}
+		if err != nil || json.Unmarshal(status, &signal) != nil || signal.LastError == "state_write_deferred" {
+			return accountSwitchError("重試狀態尚未儲存或無法驗證，未切換", "Retry state not saved or unverified; not switched")
 		}
 	}
 	return nil
@@ -64,6 +92,20 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 		return fail("另一個切換正在進行，或無法取得鎖定", "Another switch is in progress or the switch lock is unavailable")
 	}
 	defer func() { _ = lock.Close() }()
+	var cooldownArmed, keepCooldown bool
+	cooldownPath := filepath.Join(m.dataDir, "account-dialog-cooldown.json")
+	if confirm {
+		if err := m.checkAccountDialogCooldown(time.Now()); err != nil {
+			return AccountSessionSwitchResult{}, err
+		}
+		defer func() {
+			if keepCooldown || ctx.Err() != nil {
+				_ = writeJSONAtomic(cooldownPath, time.Now().UTC())
+			} else if cooldownArmed {
+				_ = os.Remove(cooldownPath)
+			}
+		}()
+	}
 	if err := ctx.Err(); err != nil {
 		return fail("切換已取消", "Switch cancelled")
 	}
@@ -89,22 +131,16 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	if target == nil {
 		return fail("帳號與工作區不在目前清單，未切換", "Account and workspace pair is not in the current list; not switched")
 	}
+	if target.Active {
+		return AccountSessionSwitchResult{AlreadyActive: true, Notice: "指定帳號與工作區已啟用 / The requested account and workspace are already active"}, nil
+	}
 	if confirm {
-		identity := safeAccountLabel(target.Email)
-		if identity == "" {
-			identity = safeAccountLabel(target.DisplayName)
+		if err := writeJSONAtomic(cooldownPath, time.Now().UTC()); err != nil {
+			return fail("無法儲存確認冷卻狀態，未切換", "Cannot save confirmation cooldown; not switched")
 		}
-		if identity == "" {
-			identity = safeAccountLabel(target.SessionID)
-		}
-		workspace := safeAccountLabel(target.Name)
-		if workspace == "" {
-			workspace = safeAccountLabel(target.Kind + " " + target.AccountID)
-		}
-		if identity == "" || workspace == "" {
-			return fail("目標身分無法辨識，未切換", "Target identity is unreadable; not switched")
-		}
-		label := identity + " | " + workspace
+		cooldownArmed = true
+		keepCooldown = true
+		label := accountTargetLabel(*target)
 		dialogCtx, cancel := context.WithTimeout(ctx, accountSwitchConfirmationTimeout)
 		approved, dialogErr := m.accountHooks.confirm(dialogCtx, label)
 		valid := dialogErr == nil && approved && dialogCtx.Err() == nil
@@ -112,6 +148,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 		if !valid {
 			return fail("未獲 Windows 確認，未切換", "Windows confirmation not granted; not switched")
 		}
+		keepCooldown = false
 	}
 	if ctx.Err() != nil {
 		return fail("切換已取消，未切換", "Switch cancelled; not switched")
@@ -129,9 +166,10 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	if err != nil {
 		return fail("共用後端埠無效，未切換", "Invalid shared backend port; not switched")
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, accountListTimeout)
 	defer cancel()
-	if err := m.accountHooks.owned(callCtx, cfg, true); err != nil {
+	verify, err := m.accountHooks.owned(callCtx, cfg, true)
+	if err != nil {
 		return fail("無法重新驗證共用後端身分，未切換", "Cannot revalidate shared backend ownership; not switched")
 	}
 	if callCtx.Err() != nil {
@@ -142,29 +180,39 @@ func (m *managementService) runAccountSwitch(ctx context.Context, sid, aid strin
 	if err := m.accountRetriesIdle(); err != nil {
 		return AccountSessionSwitchResult{}, err
 	}
-	result, err := switchAccountSessionRPC(callCtx, endpoint, sid, aid)
+	result, err := switchAccountSessionRPC(ctx, endpoint, sid, aid, accountSwitchRPCOptions{open: m.accountHooks.open, verify: verify, prepare: callCtx})
 	if err != nil {
-		return fail("無法確認切換結果，請在 Codex 檢查", "Switch outcome unconfirmed; check in Codex")
+		keepCooldown = errors.Is(err, errAccountSwitchUnconfirmed)
+		return AccountSessionSwitchResult{}, err
 	}
 	if result.LoginRequired {
-		// Defense in depth: no unsafe URL can escape this service boundary.
-		if !isSafeExternalAuthURL(result.AuthURL) {
-			return fail("登入網址不安全，請在 Codex 檢查", "Unsafe sign-in URL; check in Codex")
-		}
-		if ctx.Err() != nil {
-			return fail("切換已取消，請在 Codex 檢查", "Switch cancelled; check in Codex")
-		}
-		if err := m.accountHooks.open(result.AuthURL); err != nil {
-			return fail("無法開啟登入頁，請在 Codex 檢查", "Cannot open sign-in page; check in Codex")
-		}
 		result.Notice = "請在瀏覽器完成登入，再於 Codex 確認工作區 / Complete browser sign-in, then check the workspace in Codex"
 	} else if result.Switched {
 		result.Notice = "已切換 Codex 帳號與工作區 / Switched Codex account and workspace"
 	} else {
-		result.Notice = "切換結果未確認，請在 Codex 檢查 / Switch outcome unconfirmed; check in Codex"
+		return AccountSessionSwitchResult{}, errAccountSwitchUnconfirmed
 	}
-	// Do not pass browser credentials to any caller, including MCP text content.
-	result.AuthURL = ""
-	result.LoginID = ""
 	return result, nil
+}
+
+// Called only while holding account-switch.lock. Contains no identity data.
+func (m *managementService) checkAccountDialogCooldown(now time.Time) error {
+	path := filepath.Join(m.dataDir, "account-dialog-cooldown.json")
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var last time.Time
+	if err != nil {
+		return accountSwitchError("無法讀取確認冷卻狀態，未切換", "Cannot read confirmation cooldown; not switched")
+	}
+	if json.Unmarshal(data, &last) != nil || last.IsZero() || last.After(now) {
+		// Repair corrupt/future data to a fresh denial window, never approve now.
+		_ = writeJSONAtomic(path, now.UTC())
+		return accountSwitchError("確認冷卻狀態無效，請稍後重試", "Invalid confirmation cooldown; try again later")
+	}
+	if now.Sub(last) < time.Minute {
+		return accountSwitchError("確認已取消，請等候 60 秒後重試", "Confirmation cancelled; wait 60 seconds before retrying")
+	}
+	return nil
 }

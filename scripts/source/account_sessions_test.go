@@ -12,6 +12,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+type accountTestDisconnect struct{}
+
 func startMockAccountAppServer(t *testing.T, handler func(method string, params map[string]any) (any, *struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -49,6 +51,9 @@ func startMockAccountAppServer(t *testing.T, handler func(method string, params 
 				continue
 			}
 			res, rpcErr := handler(req.Method, req.Params)
+			if _, disconnect := res.(accountTestDisconnect); disconnect {
+				return
+			}
 			resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 			if rpcErr != nil {
 				resp["error"] = rpcErr
@@ -68,10 +73,10 @@ func TestListAccountSessionsRPC(t *testing.T) {
 		Message string `json:"message"`
 	}) {
 		if method != "accountSession/list" {
-			t.Fatalf("unexpected method %q", method)
+			t.Errorf("unexpected method %q", method)
 		}
 		if refresh, _ := params["refreshWorkspaceMetadata"].(bool); !refresh {
-			t.Fatalf("expected refreshWorkspaceMetadata=true, got %#v", params)
+			t.Errorf("expected refreshWorkspaceMetadata=true, got %#v", params)
 		}
 		return map[string]any{
 			"activeSessionId": "user-1",
@@ -114,10 +119,10 @@ func TestSwitchAccountSessionRPCImmediate(t *testing.T) {
 		Message string `json:"message"`
 	}) {
 		if method != "accountSession/switch" {
-			t.Fatalf("unexpected method %q", method)
+			t.Errorf("unexpected method %q", method)
 		}
-		if params["sessionId"] != "user-1" || params["accountId"] != "acct-biz" {
-			t.Fatalf("unexpected switch params: %#v", params)
+		if params["sessionId"] != "user-1" || params["accountId"] != "biz-abcdefghijkl" {
+			t.Errorf("unexpected switch params: %#v", params)
 		}
 		return map[string]any{
 			"activeSessionId": "user-1",
@@ -125,10 +130,10 @@ func TestSwitchAccountSessionRPCImmediate(t *testing.T) {
 				{
 					"sessionId":                  "user-1",
 					"isActive":                   true,
-					"selectedWorkspaceAccountId": "acct-biz",
+					"selectedWorkspaceAccountId": "biz-abcdefghijkl",
 					"workspaces": []map[string]any{
-						{"accountId": "acct-personal", "kind": "personal"},
-						{"accountId": "acct-biz", "name": "Acme Corp", "kind": "workspace"},
+						{"accountId": "personal-abcdefghijkl", "kind": "personal"},
+						{"accountId": "biz-abcdefghijkl", "name": "Acme Corp", "kind": "workspace"},
 					},
 				},
 			},
@@ -137,12 +142,17 @@ func TestSwitchAccountSessionRPCImmediate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	got, err := switchAccountSessionRPC(ctx, endpoint, "user-1", "acct-biz")
+	got, err := switchAccountSessionRPC(ctx, endpoint, "user-1", "biz-abcdefghijkl")
 	if err != nil {
 		t.Fatalf("switchAccountSessionRPC failed: %v", err)
 	}
-	if !got.Switched || got.LoginRequired || got.SelectedWorkspaceAccountID != "acct-biz" {
+	if !got.Switched || got.LoginRequired || got.SelectedWorkspaceAccountID != "biz-abcdefghijkl" {
 		t.Fatalf("unexpected switch result: %+v", got)
+	}
+	for _, workspace := range got.Sessions[0].Workspaces {
+		if workspace.Identifier != workspace.AccountID {
+			t.Error("switch result lost the full ID for colliding suffixes")
+		}
 	}
 }
 
@@ -159,29 +169,27 @@ func TestSwitchAccountSessionRPCBrowserLoginRequired(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	got, err := switchAccountSessionRPC(ctx, endpoint, "user-1", "acct-biz")
+	got, err := switchAccountSessionRPC(ctx, endpoint, "user-1", "acct-biz", accountSwitchRPCOptions{open: func(authURL string) error {
+		if !isSafeExternalAuthURL(authURL) {
+			t.Error("unsafe browser URL")
+		}
+		return nil
+	}})
 	if err != nil {
 		t.Fatalf("switchAccountSessionRPC failed: %v", err)
 	}
-	if got.Switched || !got.LoginRequired || got.LoginID != "login-123" || !isSafeExternalAuthURL(got.AuthURL) {
+	if got.Switched || !got.LoginRequired {
 		t.Fatalf("unexpected browser-login result: %+v", got)
 	}
 }
 
 func TestFormatWorkspaceLabelAndSafeURL(t *testing.T) {
-	personal := accountWorkspaceChoice{AccountID: "acct-1", Kind: "personal", Email: "a@example.com"}
-	biz := accountWorkspaceChoice{AccountID: "acct-2", Kind: "workspace", Name: "San-Hsien", Email: "a@example.com"}
-	if got := formatWorkspaceLabel(personal, "zh", false); got != "個人帳號" {
-		t.Fatalf("personal zh label = %q", got)
-	}
-	if got := formatWorkspaceLabel(personal, "en", true); got != "Personal (a@example.com)" {
-		t.Fatalf("personal en multi-session label = %q", got)
-	}
-	if got := formatWorkspaceLabel(biz, "zh", false); got != "商務工作區：San-Hsien" {
-		t.Fatalf("biz zh label = %q", got)
-	}
-	if got := formatWorkspaceLabel(biz, "en", false); got != "Workspace: San-Hsien" {
-		t.Fatalf("biz en label = %q", got)
+	choice := accountWorkspaceChoice{AccountID: "acct-22", Kind: "workspace", Name: "A&B", Email: "a@example.com"}
+	label := formatWorkspaceLabel(choice)
+	for _, want := range []string{"a@example.com", "A&&B", "workspace", "acct-22"} {
+		if !strings.Contains(label, want) {
+			t.Errorf("tray label missing %q", want)
+		}
 	}
 	if isSafeExternalAuthURL("javascript:alert(1)") || isSafeExternalAuthURL("http://127.0.0.1/x") {
 		t.Fatal("unsafe auth URL was accepted")

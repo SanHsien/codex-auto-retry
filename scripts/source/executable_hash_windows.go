@@ -3,10 +3,15 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -110,4 +115,68 @@ func cachedExecutableHash(path string) string {
 // executableMatchesNow rereads the executable instead of trusting the cache.
 func executableMatchesNow(state sharedServerState) bool {
 	return state.ExecutableHash != "" && state.ExecutableHash == executableHash(state.Executable)
+}
+
+// Account preparation obeys its caller's deadline even when another caller
+// holds the cache lock. The recovery and termination readers are unchanged.
+func accountExecutableHash(ctx context.Context, path string, fresh bool) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	if !fresh {
+		wait := time.NewTicker(10 * time.Millisecond)
+		defer wait.Stop()
+		for !executableHashCache.TryLock() {
+			select {
+			case <-ctx.Done():
+				return ""
+			case <-wait.C:
+			}
+		}
+		defer executableHashCache.Unlock()
+	}
+	before, err := readExecutableIdentity(file)
+	if err != nil || ctx.Err() != nil {
+		return ""
+	}
+	key := strings.ToLower(filepath.Clean(path))
+	if !fresh && executableHashCache.path == key && executableHashCache.identity == before && executableHashCache.hash != "" {
+		return executableHashCache.hash
+	}
+	stop := context.AfterFunc(ctx, func() { _ = file.Close() })
+	defer stop()
+	hash := hashAccountExecutableFile(ctx, file)
+	after, err := readExecutableIdentity(file)
+	if hash == "" || err != nil || after != before || ctx.Err() != nil {
+		return ""
+	}
+	if !fresh {
+		executableHashCache.path, executableHashCache.identity, executableHashCache.hash = key, before, hash
+	}
+	return hash
+}
+
+var hashAccountExecutableFile = func(ctx context.Context, file *os.File) string {
+	hash := sha256.New()
+	if _, err := io.Copy(hash, accountHashReader{ctx, file}); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil))
+}
+
+type accountHashReader struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (r accountHashReader) Read(buffer []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.file.Read(buffer)
 }
