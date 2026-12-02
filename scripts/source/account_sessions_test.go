@@ -14,6 +14,12 @@ import (
 
 type accountTestDisconnect struct{}
 
+type accountTestLogin struct {
+	id    string
+	url   string
+	after func(*websocket.Conn)
+}
+
 func startMockAccountAppServer(t *testing.T, handler func(method string, params map[string]any) (any, *struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -54,6 +60,13 @@ func startMockAccountAppServer(t *testing.T, handler func(method string, params 
 			if _, disconnect := res.(accountTestDisconnect); disconnect {
 				return
 			}
+			login, handsOff := res.(accountTestLogin)
+			if handsOff {
+				if login.url == "" {
+					login.url = "https://auth.openai.com/authorize?state=mock"
+				}
+				res = map[string]any{"loginId": login.id, "authUrl": login.url}
+			}
 			resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 			if rpcErr != nil {
 				resp["error"] = rpcErr
@@ -61,6 +74,9 @@ func startMockAccountAppServer(t *testing.T, handler func(method string, params 
 				resp["result"] = res
 			}
 			_ = conn.WriteJSON(resp)
+			if handsOff {
+				login.after(conn)
+			}
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -156,15 +172,14 @@ func TestSwitchAccountSessionRPCImmediate(t *testing.T) {
 	}
 }
 
-func TestSwitchAccountSessionRPCBrowserLoginRequired(t *testing.T) {
+func TestSwitchAccountSessionRPCBrowserLoginCompletes(t *testing.T) {
 	endpoint := startMockAccountAppServer(t, func(method string, _ map[string]any) (any, *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}) {
-		return map[string]any{
-			"loginId": "login-123",
-			"authUrl": "https://auth.openai.com/authorize?state=abc",
-		}, nil
+		return accountTestLogin{id: "login-123", after: func(conn *websocket.Conn) {
+			writeMockLoginCompletion(conn, "login-123", true)
+		}}, nil
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -178,7 +193,7 @@ func TestSwitchAccountSessionRPCBrowserLoginRequired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("switchAccountSessionRPC failed: %v", err)
 	}
-	if got.Switched || !got.LoginRequired {
+	if !got.Switched || got.LoginRequired {
 		t.Fatalf("unexpected browser-login result: %+v", got)
 	}
 }

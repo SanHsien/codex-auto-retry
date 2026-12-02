@@ -29,7 +29,12 @@ func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
 	var status accountSwitchStatus
 	if err == nil && json.Unmarshal(data, &status) == nil && status.UpdatedAt != nil {
 		switch status.Outcome {
-		case "unknown", "switched", "login_required", "login_cancelled", "not_sent":
+		case "unknown":
+			if time.Since(*status.UpdatedAt) >= accountSwitchRPCTimeout {
+				status.Outcome = "unknown_historical"
+			}
+			return status
+		case "switched", "login_required", "login_cancelled", "login_failed", "login_timed_out", "not_sent":
 			return status
 		}
 	}
@@ -38,6 +43,12 @@ func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
 
 func (status accountSwitchStatus) label(language string) string {
 	switch status.Outcome {
+	case "unknown_historical":
+		return text(language, "先前的切換結果未確認", "Previous switch outcome was unconfirmed")
+	case "login_failed":
+		return text(language, "登入失敗，請在 Codex 確認結果", "Sign-in failed; check the result in Codex")
+	case "login_timed_out":
+		return text(language, "等待登入逾時，請在 Codex 確認結果", "Timed out waiting for sign-in; check the result in Codex")
 	case "unknown":
 		return text(language, "???????Codex ????????", "Switch outcome unknown; Codex may still be waiting for sign-in")
 	case "switched":

@@ -38,7 +38,7 @@ type AccountSessionListResult struct {
 
 type AccountSessionSwitchResult struct {
 	AlreadyActive              bool             `json:"already_active,omitempty"`
-	Switched                   bool             `json:"switched" jsonschema:"whether the active account or workspace switched immediately"`
+	Switched                   bool             `json:"switched" jsonschema:"whether the active account or workspace switched"`
 	LoginRequired              bool             `json:"login_required" jsonschema:"whether browser sign-in is required to complete switching"`
 	ActiveSessionID            string           `json:"active_session_id,omitempty" jsonschema:"active Codex session identifier after switching"`
 	SelectedWorkspaceAccountID string           `json:"selected_workspace_account_id,omitempty" jsonschema:"active workspace account identifier after switching"`
@@ -148,13 +148,20 @@ type accountSwitchRPCOptions struct {
 	record  func() error
 	open    func(string) error
 	verify  func(net.Conn) error
+	timeout time.Duration
 }
 
 const accountSwitchRPCTimeout = 75 * time.Second
 const accountLoginCancelTimeout = 5 * time.Second
+const accountBrowserLaunchTimeout = 5 * time.Second
+
+// ShellExecuteW cannot be cancelled. Never accumulate hung shell calls.
+var accountBrowserLaunchSlot = make(chan struct{}, 1)
 
 var errAccountSwitchUnconfirmed = accountSwitchError("無法確認切換結果；Codex 可能仍有未完成的登入，請在 Codex 檢查", "Switch outcome unconfirmed; Codex may still have an unfinished login, check in Codex")
 var errAccountSwitchNotSent = accountSwitchError("中止準備，未送出切換請求", "Preparation stopped; switch request not sent")
+var errAccountLoginFailed = accountSwitchError("登入失敗，請在 Codex 確認結果", "Sign-in failed; check the result in Codex")
+var errAccountLoginTimedOut = accountSwitchError("等待登入逾時，請在 Codex 確認結果", "Timed out waiting for sign-in; check the result in Codex")
 
 func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID string, options ...accountSwitchRPCOptions) (AccountSessionSwitchResult, error) {
 	if !validAccountID(sessionID) || !validAccountID(accountID) {
@@ -166,11 +173,15 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 	var open func(string) error
 	var check func(*appServerRPCClient) error
 	var record func() error
+	limit := accountSwitchRPCTimeout
 	if len(options) > 0 {
 		verify = options[0].verify
 		open = options[0].open
 		check = options[0].check
 		record = options[0].record
+		if options[0].timeout > 0 {
+			limit = options[0].timeout
+		}
 		if options[0].prepare != nil {
 			prepCtx = options[0].prepare
 		}
@@ -195,10 +206,10 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 	}
 	// Preparation follows the caller. Once sending begins, wait independently:
 	// an interrupted caller cannot safely infer that the switch did not happen.
-	rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountSwitchRPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
 	started := false
-	if err := client.callWithLimit(rpcCtx, "accountSession/switch", params, &rawBytes, accountSwitchRPCTimeout, func() error {
+	if err := client.callWithLimit(rpcCtx, "accountSession/switch", params, &rawBytes, limit, func() error {
 		if record != nil {
 			if err := record(); err != nil {
 				return err
@@ -229,10 +240,28 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 	if len(login.AuthURL) != 0 || login.LoginID != "" {
 		var authURL string
 		if login.LoginID == "" || ctx.Err() != nil || json.Unmarshal(login.AuthURL, &authURL) != nil || !isSafeExternalAuthURL(authURL) ||
-			open == nil || open(authURL) != nil || ctx.Err() != nil {
+			open == nil {
 			return AccountSessionSwitchResult{}, cancelAbandonedAccountLogin(client, login.LoginID)
 		}
-		return AccountSessionSwitchResult{LoginRequired: true}, nil
+		deadline, _ := rpcCtx.Deadline()
+		launchCtx, stopLaunch := context.WithDeadline(ctx, deadline)
+		launchErr := launchAccountBrowser(launchCtx, open, authURL)
+		stopLaunch()
+		if launchErr != nil {
+			err := cancelAbandonedAccountLogin(client, login.LoginID)
+			if !errors.Is(err, errAccountLoginCancelled) &&
+				(errors.Is(launchErr, context.DeadlineExceeded) || errors.Is(launchErr, context.Canceled)) {
+				// The blocked launch could still open a browser. Without
+				// confirmed cancellation use the remaining login window.
+				<-rpcCtx.Done()
+				err = errAccountLoginTimedOut
+			}
+			return AccountSessionSwitchResult{}, err
+		}
+		if err := waitForAccountLogin(rpcCtx, client, login.LoginID); err != nil {
+			return AccountSessionSwitchResult{}, err
+		}
+		return AccountSessionSwitchResult{Switched: true}, nil
 	}
 
 	var parsed rawAccountSessionListResponse
@@ -263,6 +292,67 @@ func switchAccountSessionRPC(ctx context.Context, endpoint, sessionID, accountID
 		SelectedWorkspaceAccountID: selectedID,
 		Sessions:                   decoded.Sessions,
 	}, nil
+}
+
+func launchAccountBrowser(ctx context.Context, open func(string) error, authURL string) error {
+	ctx, cancel := context.WithTimeout(ctx, accountBrowserLaunchTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case accountBrowserLaunchSlot <- struct{}{}:
+	default:
+		return errAccountLoginFailed
+	}
+	result := make(chan error, 1)
+	go func() {
+		err := open(authURL)
+		<-accountBrowserLaunchSlot
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func waitForAccountLogin(ctx context.Context, client *appServerRPCClient, loginID string) error {
+	deadline, _ := ctx.Deadline()
+	_ = client.connection.SetReadDeadline(deadline)
+	_ = client.connection.SetWriteDeadline(deadline)
+	for ctx.Err() == nil {
+		_, data, err := client.connection.ReadMessage()
+		if err != nil {
+			// Losing the transport does not establish a terminal login result.
+			break
+		}
+		var message appServerWireMessage
+		if json.Unmarshal(data, &message) != nil || message.Method == "" {
+			continue
+		}
+		if len(message.ID) > 0 && string(message.ID) != "null" {
+			client.rejectServerRequest(message.ID)
+			continue
+		}
+		if message.Method != "account/login/completed" {
+			continue
+		}
+		var event struct {
+			LoginID string `json:"loginId"`
+			Success *bool  `json:"success"`
+		}
+		if json.Unmarshal(message.Params, &event) == nil && event.LoginID == loginID && event.Success != nil {
+			if *event.Success {
+				return nil
+			}
+			return errAccountLoginFailed
+		}
+	}
+	<-ctx.Done()
+	return errAccountLoginTimedOut
 }
 
 func flattenAccountWorkspaceChoices(result AccountSessionListResult) []accountWorkspaceChoice {
@@ -442,7 +532,7 @@ func cancelAbandonedAccountLogin(client *appServerRPCClient, loginID string) err
 		}
 		err := client.Call(ctx, "account/login/cancel", map[string]any{"loginId": loginID}, &response)
 		if err == nil && response.Status == "canceled" {
-			return accountSwitchError("登入已取消；未完成切換，請在 Codex 檢查", "Login cancelled; switch incomplete, check in Codex")
+			return errAccountLoginCancelled
 		}
 	}
 	return accountSwitchError("Codex 可能仍有未完成的登入，請在 Codex 檢查或取消", "Codex may still have an unfinished login; check or cancel in Codex")

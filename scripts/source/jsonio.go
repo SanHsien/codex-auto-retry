@@ -53,7 +53,7 @@ func replaceFileWithRetry(source, destination string) error {
 	delay := 15 * time.Millisecond
 	var err error
 	for attempt := 1; attempt <= atomicReplaceAttempts; attempt++ {
-		err = os.Rename(source, destination)
+		err = replaceJSONFile(source, destination)
 		if err == nil {
 			return nil
 		}

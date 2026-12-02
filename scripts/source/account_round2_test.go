@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"golang.org/x/sys/windows"
 )
 
@@ -269,6 +270,11 @@ func TestSwitchAbandonedLoginCancellation(t *testing.T) {
 				if name == "disconnected" {
 					return accountTestDisconnect{}, nil
 				}
+				if name == "good" {
+					return accountTestLogin{id: "secret-login-id", after: func(conn *websocket.Conn) {
+						writeMockLoginCompletion(conn, "secret-login-id", true)
+					}}, nil
+				}
 				if name == "caller_cancelled" {
 					cancel()
 					time.Sleep(50 * time.Millisecond)
@@ -316,7 +322,7 @@ func TestSwitchAbandonedLoginCancellation(t *testing.T) {
 			if name != "good" && err == nil {
 				t.Error("abandoned login accepted")
 			}
-			if name == "good" && (err != nil || opens != 1 || !result.LoginRequired) {
+			if name == "good" && (err != nil || opens != 1 || !result.Switched || result.LoginRequired) {
 				t.Error("good login failed")
 			}
 			raw, _ := json.Marshal(result)

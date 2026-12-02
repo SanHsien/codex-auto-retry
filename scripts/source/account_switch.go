@@ -15,6 +15,7 @@ type accountSwitchHooks struct {
 	owned   func(context.Context, Config, bool) (func(net.Conn) error, error)
 	confirm func(context.Context, string) (bool, error)
 	open    func(string) error
+	timeout time.Duration
 }
 
 var accountSwitchMutex sync.Mutex
@@ -78,7 +79,7 @@ func (m *managementService) accountRetriesIdle() error {
 	return nil
 }
 
-func (m *managementService) runAccountSwitch(ctx context.Context, matches func(accountWorkspaceChoice) bool) (AccountSessionSwitchResult, error) {
+func (m *managementService) runAccountSwitch(ctx context.Context, matches func(accountWorkspaceChoice) bool, validateList func(AccountSessionListResult) bool) (AccountSessionSwitchResult, error) {
 	fail := func(zh, en string) (AccountSessionSwitchResult, error) {
 		return AccountSessionSwitchResult{}, accountSwitchError(zh, en)
 	}
@@ -133,6 +134,9 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 	if err == nil {
 		list, err = prepareAccountTargets(list)
 	}
+	if validateList != nil && !validateList(list) {
+		return AccountSessionSwitchResult{}, errAccountTargetExpired
+	}
 	if err != nil || !list.Available {
 		return fail("共用後端未啟用或身分無法驗證，未切換", "Shared backend disabled or ownership unverified; not switched")
 	}
@@ -180,6 +184,9 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 		return fail("??????????????", "Cannot revalidate shared backend ownership; not switched")
 	}
 	verify := func(conn net.Conn) error {
+		if validateList != nil && !validateList(list) {
+			return errAccountTargetExpired
+		}
 		for _, verify := range []func(net.Conn) error{approvedBackend, freshBackend} {
 			if verify != nil {
 				if err := verify(conn); err != nil {
@@ -200,9 +207,9 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 	}
 	recorded := false
 	result, err := switchAccountSessionRPC(ctx, endpoint, target.SessionID, target.AccountID, accountSwitchRPCOptions{
-		open: m.accountHooks.open, verify: verify, prepare: callCtx,
+		open: m.accountHooks.open, verify: verify, prepare: callCtx, timeout: m.accountHooks.timeout,
 		check: func(client *appServerRPCClient) error {
-			return checkApprovedAccountTarget(callCtx, client, *target)
+			return checkApprovedAccountTarget(callCtx, client, *target, validateList)
 		},
 		record: func() error {
 			err := m.saveAccountSwitchStatus("unknown")
@@ -217,8 +224,10 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 			outcome = "not_sent"
 		case errors.Is(err, errAccountLoginCancelled):
 			outcome = "login_cancelled"
-		case err == nil && result.LoginRequired:
-			outcome = "login_required"
+		case errors.Is(err, errAccountLoginFailed):
+			outcome = "login_failed"
+		case errors.Is(err, errAccountLoginTimedOut):
+			outcome = "login_timed_out"
 		case err == nil && result.Switched:
 			outcome = "switched"
 		}
@@ -263,12 +272,15 @@ func (m *managementService) checkAccountDialogCooldown(now time.Time) error {
 }
 
 // Check the same target and label on the socket that will send the switch.
-func checkApprovedAccountTarget(ctx context.Context, client *appServerRPCClient, target accountWorkspaceChoice) error {
+func checkApprovedAccountTarget(ctx context.Context, client *appServerRPCClient, target accountWorkspaceChoice, validateList func(AccountSessionListResult) bool) error {
 	var raw rawAccountSessionListResponse
 	if err := client.Call(ctx, "accountSession/list", map[string]any{"refreshWorkspaceMetadata": false}, &raw); err != nil {
 		return errAccountSwitchNotSent
 	}
 	list, err := prepareAccountTargets(decodeAccountSessionList(raw))
+	if validateList != nil && !validateList(list) {
+		return errAccountTargetExpired
+	}
 	if err != nil {
 		return errAccountSwitchNotSent
 	}

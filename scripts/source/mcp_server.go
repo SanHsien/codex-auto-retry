@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -93,6 +95,80 @@ func mcpAccountTarget(key []byte, sessionID, accountID string) string {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(sessionID + "\x00" + accountID))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// Two minutes covers choosing a workspace. Native confirmation has its own
+// timeout and starts after the handle is consumed.
+const mcpAccountTargetTTL = 2 * time.Minute
+
+var errAccountTargetExpired = accountSwitchError("切換代號無效，請重新整理清單", "Invalid switch handle; refresh the list")
+
+type mcpAccountTargetBatch struct {
+	key     [32]byte
+	list    [32]byte
+	expires time.Time
+	unused  map[string]struct{}
+}
+
+type mcpAccountTargets struct {
+	mu      sync.Mutex
+	current *mcpAccountTargetBatch
+}
+
+func accountListFingerprint(list AccountSessionListResult) [32]byte {
+	// The typed list contains only strings, booleans and slices.
+	data, _ := json.Marshal(list)
+	return sha256.Sum256(data)
+}
+
+func (targets *mcpAccountTargets) issue(list AccountSessionListResult, now time.Time) (mcpAccountListResult, error) {
+	targets.mu.Lock()
+	defer targets.mu.Unlock()
+	targets.current = nil
+	if !list.Available {
+		return publicAccountList(nil, list), nil
+	}
+	batch := &mcpAccountTargetBatch{
+		list: accountListFingerprint(list), expires: now.Add(mcpAccountTargetTTL), unused: make(map[string]struct{}),
+	}
+	if _, err := rand.Read(batch.key[:]); err != nil {
+		return mcpAccountListResult{}, accountSwitchError("無法產生切換代號", "Cannot generate switch handles")
+	}
+	result := publicAccountList(batch.key[:], list)
+	for _, session := range result.Sessions {
+		for _, ws := range session.Workspaces {
+			batch.unused[ws.Target] = struct{}{}
+		}
+	}
+	targets.current = batch
+	return result, nil
+}
+
+func (targets *mcpAccountTargets) consume(target string, now time.Time) *mcpAccountTargetBatch {
+	targets.mu.Lock()
+	defer targets.mu.Unlock()
+	batch := targets.current
+	if batch == nil || !now.Before(batch.expires) {
+		return nil
+	}
+	if _, ok := batch.unused[target]; !ok {
+		return nil
+	}
+	delete(batch.unused, target)
+	return batch
+}
+
+func (targets *mcpAccountTargets) validate(batch *mcpAccountTargetBatch, list AccountSessionListResult) bool {
+	targets.mu.Lock()
+	defer targets.mu.Unlock()
+	if targets.current != batch {
+		return false
+	}
+	if batch.list != accountListFingerprint(list) {
+		targets.current = nil
+		return false
+	}
+	return true
 }
 
 func publicAccountList(key []byte, list AccountSessionListResult) mcpAccountListResult {
@@ -345,8 +421,7 @@ func newManagementMCPServer(service *managementService, serviceCtx context.Conte
 		return nil, snapshot, err
 	})
 
-	accountTargetKey := make([]byte, 32)
-	_, keyErr := rand.Read(accountTargetKey)
+	var accountTargets mcpAccountTargets
 
 	mcp.AddTool(server, &mcp.Tool{
 		Meta:        accountToolMeta(),
@@ -365,14 +440,13 @@ func newManagementMCPServer(service *managementService, serviceCtx context.Conte
 		Description: "從共用 Codex 後端查詢目前可用的個人帳號與商務工作區清單。 / Query available personal and business workspaces from the shared Codex backend.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false), Title: "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces"},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, mcpAccountListResult, error) {
-		if keyErr != nil {
-			return nil, mcpAccountListResult{}, accountSwitchError("????????", "Cannot generate switch handles")
-		}
 		result, err := service.listAccountSessions(ctx, true)
 		if err != nil {
-			err = accountSwitchError("無法讀取帳號清單", "Cannot list accounts")
+			_, _ = accountTargets.issue(AccountSessionListResult{}, time.Now())
+			return nil, mcpAccountListResult{}, accountSwitchError("無法讀取帳號清單", "Cannot list accounts")
 		}
-		return nil, publicAccountList(accountTargetKey, result), err
+		public, err := accountTargets.issue(result, time.Now())
+		return nil, public, err
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -391,11 +465,14 @@ func newManagementMCPServer(service *managementService, serviceCtx context.Conte
 		if ctx.Err() != nil {
 			cancel()
 		}
-		if keyErr != nil || len(input.Target) != sha256.Size*2 {
-			return nil, mcpAccountSwitchResult{}, accountSwitchError("??????????????", "Invalid switch handle; refresh the list")
+		batch := accountTargets.consume(input.Target, time.Now())
+		if batch == nil {
+			return nil, mcpAccountSwitchResult{}, errAccountTargetExpired
 		}
 		result, err := service.runAccountSwitch(switchCtx, func(choice accountWorkspaceChoice) bool {
-			return hmac.Equal([]byte(input.Target), []byte(mcpAccountTarget(accountTargetKey, choice.SessionID, choice.AccountID)))
+			return hmac.Equal([]byte(input.Target), []byte(mcpAccountTarget(batch.key[:], choice.SessionID, choice.AccountID)))
+		}, func(list AccountSessionListResult) bool {
+			return accountTargets.validate(batch, list)
 		})
 		return nil, mcpAccountSwitchResult{
 			Switched: result.Switched, LoginRequired: result.LoginRequired, AlreadyActive: result.AlreadyActive,

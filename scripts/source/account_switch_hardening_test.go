@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -567,7 +568,15 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 				if method == "thread/loaded/list" {
 					return map[string]any{"data": []string{}}, nil
 				}
-				return map[string]any{"loginId": "private-login", "authUrl": target}, nil
+				if method == "account/login/cancel" {
+					return map[string]string{"status": "canceled"}, nil
+				}
+				if !isSafeExternalAuthURL(target) {
+					return map[string]string{"loginId": "private-login", "authUrl": target}, nil
+				}
+				return accountTestLogin{id: "private-login", url: target, after: func(conn *websocket.Conn) {
+					writeMockLoginCompletion(conn, "private-login", true)
+				}}, nil
 			})
 			cfg, _ := loadOrCreateConfig(m.configPath)
 			cfg.SharedAppServerPort, _ = strconv.Atoi(strings.TrimPrefix(endpoint, "ws://127.0.0.1:"))

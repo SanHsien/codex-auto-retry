@@ -378,6 +378,9 @@ async function loadAccountSwitchStatus(): Promise<void> {
     const status = result.isError ? undefined : result.structuredContent as Partial<AccountSwitchStatus> | undefined;
     const outcomes = new Map<string, string>([
       ["none", ""],
+      ["unknown_historical", L("先前的切換結果未確認", "Previous switch outcome was unconfirmed")],
+      ["login_failed", L("登入失敗，請在 Codex 確認結果", "Sign-in failed; check the result in Codex")],
+      ["login_timed_out", L("等待登入逾時，請在 Codex 確認結果", "Timed out waiting for sign-in; check the result in Codex")],
       ["unknown", L("切換結果未知，Codex 可能仍在等待登入", "Switch outcome unknown; Codex may still be waiting for sign-in")],
       ["switched", L("已切換 Codex 帳號／工作區", "Codex account or workspace switched")],
       ["login_required", L("已交由瀏覽器登入，請在 Codex 確認結果", "Sign-in handed to browser; check the result in Codex")],
