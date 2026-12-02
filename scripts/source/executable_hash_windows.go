@@ -15,9 +15,9 @@ import (
 // Tests replace this function to count full-file reads.
 var hashExecutableFile = hashFileContents
 
-// executableIdentity changes when a file is replaced or written. changeTime
+// fileIdentity changes when a file is replaced or written. changeTime
 // also moves when a writer restores the size and last write time.
-type executableIdentity struct {
+type fileIdentity struct {
 	volume     uint32
 	fileIndex  uint64
 	size       uint64
@@ -40,7 +40,7 @@ type fileBasicInfo struct {
 var executableHashCache struct {
 	sync.Mutex
 	path     string
-	identity executableIdentity
+	identity fileIdentity
 	hash     string
 }
 
@@ -48,23 +48,23 @@ func resetExecutableHashCache() {
 	executableHashCache.Lock()
 	defer executableHashCache.Unlock()
 	executableHashCache.path = ""
-	executableHashCache.identity = executableIdentity{}
+	executableHashCache.identity = fileIdentity{}
 	executableHashCache.hash = ""
 }
 
-func readExecutableIdentity(file *os.File) (executableIdentity, error) {
+func readFileIdentity(file *os.File) (fileIdentity, error) {
 	handle := windows.Handle(file.Fd())
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		return executableIdentity{}, err
+		return fileIdentity{}, err
 	}
 	var basic fileBasicInfo
 	if err := windows.GetFileInformationByHandleEx(
 		handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)),
 	); err != nil {
-		return executableIdentity{}, err
+		return fileIdentity{}, err
 	}
-	return executableIdentity{
+	return fileIdentity{
 		volume:     info.VolumeSerialNumber,
 		fileIndex:  uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow),
 		size:       uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow),
@@ -87,7 +87,7 @@ func cachedExecutableHash(path string) string {
 
 	executableHashCache.Lock()
 	defer executableHashCache.Unlock()
-	before, err := readExecutableIdentity(file)
+	before, err := readFileIdentity(file)
 	if err != nil {
 		// Without an identity there is no safe way to reuse a hash.
 		return hashExecutableFile(file)
@@ -99,7 +99,7 @@ func cachedExecutableHash(path string) string {
 	if hash == "" {
 		return ""
 	}
-	if after, err := readExecutableIdentity(file); err == nil && after == before {
+	if after, err := readFileIdentity(file); err == nil && after == before {
 		executableHashCache.path = key
 		executableHashCache.identity = before
 		executableHashCache.hash = hash

@@ -284,13 +284,16 @@ func processPathAndCommandLine(pid uint32) (string, string) {
 		return "", ""
 	}
 	defer windows.CloseHandle(handle)
-	var path string
+	return processImagePath(handle), processCommandLine(handle)
+}
+
+func processImagePath(handle windows.Handle) string {
 	buffer := make([]uint16, windows.MAX_LONG_PATH)
 	size := uint32(len(buffer))
 	if windows.QueryFullProcessImageName(handle, 0, &buffer[0], &size) == nil && size > 0 {
-		path = windows.UTF16ToString(buffer[:size])
+		return windows.UTF16ToString(buffer[:size])
 	}
-	return path, processCommandLine(handle)
+	return ""
 }
 
 // processCommandLine reads ProcessCommandLineInformation (Windows 8.1+), which

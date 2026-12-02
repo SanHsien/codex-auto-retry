@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -243,6 +244,9 @@ func TestDesktopTransportHungSnapshotReportsControllerTimeout(t *testing.T) {
 // not Codex Desktop is running. 1 s is 1/20 of the limit; the native probe
 // measured in milliseconds.
 func TestDesktopTransportLiveProbeStaysFarBelowTimeout(t *testing.T) {
+	if os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
+		t.Skip("set CODEX_AUTO_RETRY_LIVE_PROBES=1 to query the live desktop")
+	}
 	checker := nativeDesktopTransportChecker{expectedEndpoint: func() string { return "ws://127.0.0.1:49622" }}
 	for i := 0; i < 5; i++ {
 		start := time.Now()

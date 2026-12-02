@@ -300,22 +300,22 @@ func TestSharedServerStateMarksHiddenInheritedConsole(t *testing.T) {
 
 func TestSharedServerProcessCreationTimePreventsPIDReuse(t *testing.T) {
 	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
-	if !processCreationTimeMatches(now, now.Add(5*time.Second).Format(time.RFC3339Nano)) {
+	if !processCreationTimeMatches(now, now.Add(15*time.Second)) {
 		t.Fatal("a process created within the ownership tolerance was rejected")
 	}
-	if !processCreationTimeMatches(now, now.Add(-5*time.Second).Format(time.RFC3339Nano)) {
+	if !processCreationTimeMatches(now, now.Add(-15*time.Second)) {
 		t.Fatal("a process created within the negative ownership tolerance was rejected")
 	}
-	for _, creation := range []string{
-		now.Add(3 * time.Minute).Format(time.RFC3339Nano),
-		now.Add(-3 * time.Minute).Format(time.RFC3339Nano),
-		"not-a-timestamp",
+	for _, creation := range []time.Time{
+		now.Add(15*time.Second + time.Nanosecond),
+		now.Add(-15*time.Second - time.Nanosecond),
+		{},
 	} {
 		if processCreationTimeMatches(now, creation) {
 			t.Fatalf("PID reuse candidate was accepted: %q", creation)
 		}
 	}
-	if processCreationTimeMatches(time.Time{}, now.Format(time.RFC3339Nano)) {
+	if processCreationTimeMatches(time.Time{}, now) {
 		t.Fatal("legacy state without a creation timestamp was treated as owned")
 	}
 }

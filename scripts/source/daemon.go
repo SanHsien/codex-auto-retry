@@ -274,11 +274,10 @@ func (d *daemon) checkSharedAppServerMemory(ctx context.Context, now time.Time) 
 	d.mu.Unlock()
 }
 
-// A cleanup runs two ownership checks, each limited to 8 seconds. The old
-// 2-second limit could expire before the second check finished.
+// Bound the entire cleanup, including its last client check and termination.
 const sharedCleanupTimeout = 20 * time.Second
 
-// Each attempt starts PowerShell, so do not repeat a failure on every scan.
+// Keep a failed cleanup from running again on every scan.
 const sharedCleanupRetryDelay = 60 * time.Second
 
 const sharedCleanupPollInterval = 100 * time.Millisecond

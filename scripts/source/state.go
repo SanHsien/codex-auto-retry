@@ -34,6 +34,11 @@ func loadState(path string) (RuntimeState, error) {
 	if err != nil {
 		return state, err
 	}
+	return decodeRuntimeState(data)
+}
+
+func decodeRuntimeState(data []byte) (RuntimeState, error) {
+	state := newRuntimeState()
 	if len(data) > maxRuntimeStateBytes {
 		return state, fmt.Errorf("runtime state exceeds %d bytes", maxRuntimeStateBytes)
 	}

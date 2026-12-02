@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -480,59 +482,55 @@ func (m *sharedServerManager) readState() (sharedServerState, error) {
 	return state, nil
 }
 
-func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServerState) bool {
-	powerShell, err := resolvePowerShellExecutable(m.config.PowerShellExecutable)
-	if err != nil {
-		return false
-	}
-	commandCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	command := exec.CommandContext(commandCtx, powerShell,
-		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-",
-	)
-	command.Stdin = strings.NewReader(powerShellScriptInput(fmt.Sprintf(`
-$process = Get-CimInstance Win32_Process -Filter "ProcessId = %d" -ErrorAction Stop
-if ($process) {
-  [Console]::Out.Write(($process | Select-Object ExecutablePath,CommandLine,@{Name='CreationDate';Expression={ if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' } }} | ConvertTo-Json -Compress))
+var ownershipRequiredProcs = []*windows.LazyProc{
+	modTransportKernel32.NewProc("OpenProcess"),
+	modTransportKernel32.NewProc("QueryFullProcessImageNameW"),
+	modTransportKernel32.NewProc("GetProcessTimes"),
+	modTransportNTDLL.NewProc("NtQueryInformationProcess"),
 }
-`, state.PID)))
-	command.Stderr = nil
-	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	data, err := command.Output()
+
+func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServerState) bool {
+	if ctx.Err() != nil || state.PID <= 0 || uint64(state.PID) > uint64(^uint32(0)) ||
+		state.StartedAt.IsZero() || state.Executable == "" || state.Endpoint == "" {
+		return false
+	}
+	for _, proc := range ownershipRequiredProcs {
+		if proc.Find() != nil {
+			return false
+		}
+	}
+	// Hold one handle so all three checks describe the same process, even if
+	// the PID is reused during the check.
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(state.PID))
 	if err != nil {
 		return false
 	}
-	var process struct {
-		ExecutablePath string `json:"ExecutablePath"`
-		CommandLine    string `json:"CommandLine"`
-		CreationDate   string `json:"CreationDate"`
-	}
-	if err := json.Unmarshal(data, &process); err != nil {
+	defer windows.CloseHandle(handle)
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil ||
+		created == (windows.Filetime{}) || exited != (windows.Filetime{}) {
 		return false
 	}
-	return processCreationTimeMatches(state.StartedAt, process.CreationDate) &&
-		strings.EqualFold(filepath.Clean(process.ExecutablePath), filepath.Clean(state.Executable)) &&
-		strings.Contains(strings.ToLower(process.CommandLine), "app-server") &&
-		strings.Contains(strings.ToLower(process.CommandLine), strings.ToLower(state.Endpoint))
+	if !processCreationTimeMatches(state.StartedAt, time.Unix(0, created.Nanoseconds())) {
+		return false
+	}
+	image := processImagePath(handle)
+	if image == "" || !strings.EqualFold(filepath.Clean(image), filepath.Clean(state.Executable)) {
+		return false
+	}
+	commandLine := strings.ToLower(processCommandLine(handle))
+	return ctx.Err() == nil && strings.Contains(commandLine, "app-server") &&
+		strings.Contains(commandLine, strings.ToLower(state.Endpoint))
 }
 
 // processCreationTimeMatches closes the PID-reuse window. A state record from
 // an older release may not contain StartedAt; treating that as unowned is
 // deliberately conservative because an identical Codex executable and
 // command line can be started independently by the user.
-func processCreationTimeMatches(startedAt time.Time, creationDate string) bool {
-	if startedAt.IsZero() || strings.TrimSpace(creationDate) == "" {
-		return false
-	}
-	created, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(creationDate))
-	if err != nil {
-		return false
-	}
-	delta := created.Sub(startedAt.UTC())
-	if delta < 0 {
-		delta = -delta
-	}
-	return delta <= sharedServerProcessStartTolerance
+func processCreationTimeMatches(startedAt, created time.Time) bool {
+	return !startedAt.IsZero() && !created.IsZero() &&
+		!created.Before(startedAt.Add(-sharedServerProcessStartTolerance)) &&
+		!created.After(startedAt.Add(sharedServerProcessStartTolerance))
 }
 
 func (m *sharedServerManager) probe(ctx context.Context) error {

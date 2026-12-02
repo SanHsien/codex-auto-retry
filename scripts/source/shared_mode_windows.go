@@ -646,7 +646,13 @@ func restoreOwnedSharedEnvironment(dataDir string, legacyEndpoints ...string) (s
 	return sharedEnvironmentResult{Restored: !changedByUser, ChangedByUser: changedByUser}, nil
 }
 
-func readUserEnvironment(name string) (string, bool, error) {
+var (
+	readUserEnvironment    = readPersistentUserEnvironment
+	writeUserEnvironment   = writePersistentUserEnvironment
+	restoreUserEnvironment = restorePersistentUserEnvironment
+)
+
+func readPersistentUserEnvironment(name string) (string, bool, error) {
 	key, err := registry.OpenKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		return "", false, nil
@@ -665,7 +671,7 @@ func readUserEnvironment(name string) (string, bool, error) {
 	return value, true, nil
 }
 
-func writeUserEnvironment(name, value string) error {
+func writePersistentUserEnvironment(name, value string) error {
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -674,7 +680,7 @@ func writeUserEnvironment(name, value string) error {
 	return key.SetStringValue(name, value)
 }
 
-func restoreUserEnvironment(name, value string, present bool) error {
+func restorePersistentUserEnvironment(name, value string, present bool) error {
 	key, err := registry.OpenKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.SET_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		if !present {
@@ -695,10 +701,7 @@ func restoreUserEnvironment(name, value string, present bool) error {
 	return nil
 }
 
-// userEnvironmentSubKey is the HKCU key holding persistent user environment
-// variables. Tests point it at a private scratch key so they never write to the
-// live user environment.
-var userEnvironmentSubKey = `Environment`
+const userEnvironmentSubKey = `Environment`
 
 // broadcastEnvironmentChange is replaceable so tests do not notify every
 // top-level window about scratch-key changes.

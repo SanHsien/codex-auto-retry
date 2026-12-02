@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,9 @@ func TestCodexIPCRequestIDsAreDistinct(t *testing.T) {
 }
 
 func TestOfficialIPCProbeAgainstLiveRouterWhenAvailable(t *testing.T) {
+	if os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
+		t.Skip("set CODEX_AUTO_RETRY_LIVE_PROBES=1 to probe the live desktop router")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ready, err := (&windowsOfficialDesktopIPC{}).Available(ctx)
