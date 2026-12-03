@@ -9,6 +9,12 @@ const maxAutomaticRecoveryDuration = 30 * time.Minute
 
 func (d *daemon) reconcileStartupState(now time.Time) {
 	for threadID, thread := range d.state.Threads {
+		// Older versions saved automatic retries for scripted runs, and a quota
+		// wait can be days away. A manual restart looks the same in the saved
+		// state, so it is cleared too.
+		if d.skipScriptedRunLocked(threadID, automaticRetryRollout(thread, now), thread) {
+			continue
+		}
 		if thread.Awaiting == nil || thread.Awaiting.RetryTurnID != "" {
 			continue
 		}
@@ -432,6 +438,9 @@ func (d *daemon) scheduleFailureLocked(item scannedEvent, key string, now time.T
 	if !decision.Retry {
 		d.resetRetryStateLocked(item.ThreadID, thread)
 		d.logger.Printf("retry skipped thread=%s category=non_retryable reason=%s", shortThreadID(item.ThreadID), decision.Reason)
+		return
+	}
+	if d.skipScriptedRunLocked(item.ThreadID, item.RolloutPath, thread) {
 		return
 	}
 	// A usage-limit error says when the quota returns. Wait for that moment

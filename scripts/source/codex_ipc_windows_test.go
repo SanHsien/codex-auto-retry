@@ -54,8 +54,8 @@ func TestCodexIPCRequestIDsAreDistinct(t *testing.T) {
 }
 
 func TestOfficialIPCProbeAgainstLiveRouterWhenAvailable(t *testing.T) {
-	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
-		t.Skip("enable native probes on an isolated CI runner")
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" && os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
+		t.Skip("enable native probes on isolated CI or explicitly opt in to live probes")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

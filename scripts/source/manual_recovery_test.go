@@ -31,7 +31,7 @@ func TestCancelKeepsTaskAsRestartableCancelledEntry(t *testing.T) {
 	if stoppedRetryIsVisible(thread, now.Add(25*time.Hour)) {
 		t.Fatal("a cancelled task stayed visible beyond its window")
 	}
-	rows := managedRetries(d.state, now.Add(time.Hour), languageChinese)
+	rows := managedRetries(d.state.Threads, now.Add(time.Hour), languageChinese)
 	if len(rows) != 1 || rows[0].State != "stopped" || !rows[0].CanRestart || rows[0].StopReason != stopReasonUserCancelled {
 		t.Fatalf("cancelled task is not listed for restart: %+v", rows)
 	}

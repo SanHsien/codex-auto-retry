@@ -56,12 +56,20 @@ func (r *failOpenRunner) FailOpenSharedBackend(context.Context) error {
 
 type cleanupRunner struct {
 	*fakeResumeRunner
-	cleanupCalls int
-	cleanupErr   error
+	cleanupCalls  int
+	cleanupErr    error
+	cleanupBudget time.Duration
+	onCleanup     func(context.Context)
 }
 
-func (r *cleanupRunner) ReconcileSharedBackendCleanup(context.Context) error {
+func (r *cleanupRunner) ReconcileSharedBackendCleanup(ctx context.Context) error {
 	r.cleanupCalls++
+	if deadline, ok := ctx.Deadline(); ok {
+		r.cleanupBudget = time.Until(deadline)
+	}
+	if r.onCleanup != nil {
+		r.onCleanup(ctx)
+	}
 	return r.cleanupErr
 }
 
@@ -277,6 +285,92 @@ func TestDisabledSharedBackendReconcilesDeferredCleanup(t *testing.T) {
 	}
 	if runner.cleanupCalls != 1 {
 		t.Fatalf("disabled shared backend did not reconcile cleanup: %d", runner.cleanupCalls)
+	}
+}
+
+// One cleanup starts two ownership checks. Each starts PowerShell and can take
+// up to 8 seconds.
+func TestDisabledSharedBackendCleanupHasTimeForBothOwnershipChecks(t *testing.T) {
+	config := isolatedConfig(t.TempDir())
+	config.SharedAppServerEnabled = false
+	runner := &cleanupRunner{fakeResumeRunner: successfulRunner()}
+	d := newTestDaemon(t, config, runner)
+	if err := d.tick(context.Background(), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if runner.cleanupBudget < 17*time.Second || runner.cleanupBudget > 30*time.Second {
+		t.Fatalf("cleanup budget = %v, want 17-30s", runner.cleanupBudget)
+	}
+}
+
+func TestDisabledSharedBackendCleanupBacksOffAfterFailure(t *testing.T) {
+	config := isolatedConfig(t.TempDir())
+	config.SharedAppServerEnabled = false
+	runner := &cleanupRunner{fakeResumeRunner: successfulRunner(), cleanupErr: errSharedServerOwnershipUnknown}
+	d := newTestDaemon(t, config, runner)
+	start := time.Now().UTC()
+	tickAt := func(offset time.Duration, want int) {
+		t.Helper()
+		if err := d.tick(context.Background(), start.Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+		if runner.cleanupCalls != want {
+			t.Fatalf("cleanup calls at +%v = %d, want %d", offset, runner.cleanupCalls, want)
+		}
+	}
+	tickAt(0, 1)
+	tickAt(3*time.Second, 1)
+	tickAt(50*time.Second, 1)
+	tickAt(90*time.Second, 2)
+
+	// A deferral while Desktop is open is not a failure. Check again on the next
+	// tick, so the backend is cleaned up soon after Desktop closes.
+	runner.cleanupErr = errSharedServerMigrationDeferred
+	tickAt(180*time.Second, 3)
+	tickAt(183*time.Second, 4)
+	runner.cleanupErr = nil
+	tickAt(186*time.Second, 5)
+	tickAt(189*time.Second, 6)
+}
+
+func TestUrgentRequestStopsSharedBackendCleanup(t *testing.T) {
+	for _, name := range []string{"stop.signal", sharedRecoveryRequestFile} {
+		t.Run(name, func(t *testing.T) {
+			config := isolatedConfig(t.TempDir())
+			config.SharedAppServerEnabled = false
+			runner := &cleanupRunner{fakeResumeRunner: successfulRunner(), cleanupErr: context.Canceled}
+			d := newTestDaemon(t, config, runner)
+			runner.onCleanup = func(ctx context.Context) {
+				if err := os.WriteFile(filepath.Join(d.dataDir, name), []byte("{}"), 0o600); err != nil {
+					t.Error(err)
+					return
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(10 * time.Second):
+					t.Error("the request did not stop the cleanup")
+				}
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					t.Errorf("cleanup ended with %v, want cancellation", ctx.Err())
+				}
+			}
+			d.reconcileSharedBackendCleanup(context.Background(), time.Now().UTC())
+			if runner.cleanupCalls != 1 || !d.sharedCleanupRetryAt.IsZero() {
+				t.Fatalf("calls=%d retryAt=%v, want one call and no wait", runner.cleanupCalls, d.sharedCleanupRetryAt)
+			}
+		})
+	}
+}
+
+func TestEnablingSharedBackendClearsCleanupWait(t *testing.T) {
+	runner := &cleanupRunner{fakeResumeRunner: successfulRunner()}
+	d := newTestDaemon(t, isolatedConfig(t.TempDir()), runner)
+	d.sharedCleanupRetryAt = time.Now().Add(time.Hour)
+	if err := d.tick(context.Background(), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if !d.sharedCleanupRetryAt.IsZero() {
+		t.Fatalf("cleanup wait was kept: %v", d.sharedCleanupRetryAt)
 	}
 }
 

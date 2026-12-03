@@ -16,9 +16,6 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// Namespaced marker only; registry reads/writes are replaced by a memory map.
-const testEnvironmentRoot = `Software\codex-auto-retry-tests`
-
 // liveTestEnvironmentPrefix covers every name Go tests and PowerShell smoke
 // tests generate (CODEX_AUTO_RETRY_TEST_*, CODEX_AUTO_RETRY_ENV_TEST_*).
 const liveTestEnvironmentPrefix = "CODEX_AUTO_RETRY_"
@@ -31,6 +28,24 @@ func TestMain(m *testing.M) {
 		var b [1]byte
 		_, _ = os.Stdin.Read(b[:])
 		os.Exit(0)
+	}
+	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD") == "1" {
+		runSharedOwnershipChild()
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "/PID" {
+		if marker := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_TEST_TASKKILL"); marker != "" {
+			if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+			}
+			os.Exit(1)
+		}
+	}
+	if marker := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_TEST_SHELL"); marker != "" && len(os.Args) > 1 && os.Args[1] == "-NoProfile" {
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(1)
 	}
 	// All defaults (including session discovery) resolve inside the test tree.
 	// These are process-local variables, never user/system environment settings.
@@ -52,37 +67,33 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "live user environment could not be read:", err)
 		os.Exit(1)
 	}
-	userEnvironmentSubKey = testEnvironmentRoot + `\` + id
-	broadcastEnvironmentChange = func() {}
-	// Entirely in-process: even scratch registry writes are unnecessary.
-	var mu sync.Mutex
-	values := map[string]string{}
+	var environmentMu sync.Mutex
+	environment := make(map[string]string)
 	readUserEnvironment = func(name string) (string, bool, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		v, ok := values[name]
-		return v, ok, nil
-	}
-	writeUserEnvironment = func(name, value string) error {
-		mu.Lock()
-		defer mu.Unlock()
-		values[name] = value
-		return nil
+		environmentMu.Lock()
+		defer environmentMu.Unlock()
+		value, found := environment[strings.ToUpper(name)]
+		return value, found, nil
 	}
 	restoreUserEnvironment = func(name, value string, present bool) error {
-		mu.Lock()
-		defer mu.Unlock()
+		environmentMu.Lock()
+		defer environmentMu.Unlock()
+		key := strings.ToUpper(name)
 		if present {
-			values[name] = value
+			environment[key] = value
 		} else {
-			delete(values, name)
+			delete(environment, key)
 		}
 		return nil
 	}
+	writeUserEnvironment = func(name, value string) error { return restoreUserEnvironment(name, value, true) }
+	broadcastEnvironmentChange = func() {}
+	desktopRunningProbe = func() bool { return false }
 	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
-		desktopRunningProbe = func() bool { return false }
 		codexDesktopRunning = func() bool { return false }
 	}
+	// Tests use the real default port, so never read live connections.
+	sharedServerHasClients = func(int, int) (bool, error) { return false, nil }
 
 	code := m.Run()
 
@@ -109,8 +120,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// liveTestEnvironmentNames reads the real user environment key directly, not
-// through userEnvironmentSubKey, so the leak check cannot be redirected.
+// liveTestEnvironmentNames reads only value names for the leak check.
 func liveTestEnvironmentNames() (map[string]bool, error) {
 	names := map[string]bool{}
 	key, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE)
@@ -134,13 +144,13 @@ func liveTestEnvironmentNames() (map[string]bool, error) {
 }
 
 func TestUserEnvironmentIsIsolatedDuringTests(t *testing.T) {
-	if !strings.HasPrefix(userEnvironmentSubKey, testEnvironmentRoot+`\`) {
-		t.Fatalf("tests use the live user environment key %q", userEnvironmentSubKey)
-	}
 	name := fmt.Sprintf("CODEX_AUTO_RETRY_TEST_ISOLATION_%d", time.Now().UnixNano())
 	t.Cleanup(func() { _ = restoreUserEnvironment(name, "", false) })
 	if err := writeUserEnvironment(name, "ws://127.0.0.1:1"); err != nil {
 		t.Fatal(err)
+	}
+	if value, present, err := readUserEnvironment(strings.ToLower(name)); err != nil || !present || value != "ws://127.0.0.1:1" {
+		t.Fatalf("test environment did not preserve its value: %q, %v, %v", value, present, err)
 	}
 	live, err := liveTestEnvironmentNames()
 	if err != nil {
@@ -175,21 +185,21 @@ func TestRealRegistryEnvironmentFunctionsUseScratchKey(t *testing.T) {
 	const name = "scratch"
 	check := func(want string, present bool) {
 		t.Helper()
-		got, exists, err := readRegistryUserEnvironment(name)
+		got, exists, err := readPersistentUserEnvironment(name)
 		if err != nil || got != want || exists != present {
 			t.Fatalf("registry scratch read: value=%q present=%v err=%v", got, exists, err)
 		}
 	}
 	check("", false)
-	if err := writeRegistryUserEnvironment(name, "first"); err != nil {
+	if err := writePersistentUserEnvironment(name, "first"); err != nil {
 		t.Fatal(err)
 	}
 	check("first", true)
-	if err := restoreRegistryUserEnvironment(name, "restored", true); err != nil {
+	if err := restorePersistentUserEnvironment(name, "restored", true); err != nil {
 		t.Fatal(err)
 	}
 	check("restored", true)
-	if err := restoreRegistryUserEnvironment(name, "", false); err != nil {
+	if err := restorePersistentUserEnvironment(name, "", false); err != nil {
 		t.Fatal(err)
 	}
 	check("", false)

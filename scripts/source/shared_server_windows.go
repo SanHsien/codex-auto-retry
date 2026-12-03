@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -420,16 +422,21 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 	if !m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
 		return nil
 	}
-	if codexDesktopRunning() {
+	if desktopRunningProbe() {
 		return errSharedServerMigrationDeferred
 	}
 	if m.probe(ctx) == nil {
 		if !validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) ||
-			!m.SupportsHome(state.CodexHome) || !m.ownsProcess(ctx, state) {
+			!m.SupportsHome(state.CodexHome) {
+			return errSharedServerPortConflict
+		}
+		handle, verified := openOwnedSharedServerProcess(ctx, state)
+		if !verified {
 			return errSharedServerPortConflict
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		err = terminateProcessTree(stopCtx, state.PID)
+		err = m.terminateOwnedBackend(stopCtx, state, handle)
+		_ = windows.CloseHandle(handle)
 		cancel()
 		if err != nil {
 			return err
@@ -482,61 +489,6 @@ func (m *sharedServerManager) readState() (sharedServerState, error) {
 	return state, nil
 }
 
-func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServerState) bool {
-	powerShell, err := resolvePowerShellExecutable(m.config.PowerShellExecutable)
-	if err != nil {
-		return false
-	}
-	commandCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	command := exec.CommandContext(commandCtx, powerShell,
-		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-",
-	)
-	command.Stdin = strings.NewReader(powerShellScriptInput(fmt.Sprintf(`
-$process = Get-CimInstance Win32_Process -Filter "ProcessId = %d" -ErrorAction Stop
-if ($process) {
-  [Console]::Out.Write(($process | Select-Object ExecutablePath,CommandLine,@{Name='CreationDate';Expression={ if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' } }} | ConvertTo-Json -Compress))
-}
-`, state.PID)))
-	command.Stderr = nil
-	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	data, err := command.Output()
-	if err != nil {
-		return false
-	}
-	var process struct {
-		ExecutablePath string `json:"ExecutablePath"`
-		CommandLine    string `json:"CommandLine"`
-		CreationDate   string `json:"CreationDate"`
-	}
-	if err := json.Unmarshal(data, &process); err != nil {
-		return false
-	}
-	return processCreationTimeMatches(state.StartedAt, process.CreationDate) &&
-		strings.EqualFold(filepath.Clean(process.ExecutablePath), filepath.Clean(state.Executable)) &&
-		strings.Contains(strings.ToLower(process.CommandLine), "app-server") &&
-		strings.Contains(strings.ToLower(process.CommandLine), strings.ToLower(state.Endpoint))
-}
-
-// processCreationTimeMatches closes the PID-reuse window. A state record from
-// an older release may not contain StartedAt; treating that as unowned is
-// deliberately conservative because an identical Codex executable and
-// command line can be started independently by the user.
-func processCreationTimeMatches(startedAt time.Time, creationDate string) bool {
-	if startedAt.IsZero() || strings.TrimSpace(creationDate) == "" {
-		return false
-	}
-	created, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(creationDate))
-	if err != nil {
-		return false
-	}
-	delta := created.Sub(startedAt.UTC())
-	if delta < 0 {
-		delta = -delta
-	}
-	return delta <= sharedServerProcessStartTolerance
-}
-
 func (m *sharedServerManager) probe(ctx context.Context) error {
 	client, err := dialAppServerRPC(ctx, m.endpoint)
 	if err != nil {
@@ -586,24 +538,23 @@ func (m *sharedServerManager) start(executable string) error {
 	command.Stdout = devNull
 	command.Stderr = devNull
 	command.SysProcAttr = hiddenInheritedConsoleAttributes()
-	if err := command.Start(); err != nil {
+	job, startedAt, err := startProcessInJob(command)
+	if err != nil {
 		return err
 	}
 	pid := command.Process.Pid
-	// A missing creation timestamp disables account switching for this process.
-	created, _ := startedAccountProcessCreationTime(pid)
 	if err := command.Process.Release(); err != nil {
-		return err
+		return errors.Join(err, stopUnpublishedBackend(job))
 	}
 	state := sharedServerState{
 		PID: pid, Endpoint: m.endpoint, CodexHome: m.codexHome,
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
 		ExecutableHash: hash, MCPConfigHash: mcpConfigHash,
-		StartedAt: time.Now().UTC(), LaunchMode: sharedServerLaunchMode, ProcessCreationTime: created,
+		StartedAt: startedAt, LaunchMode: sharedServerLaunchMode,
+		ProcessCreationTime: accountFiletime(windows.NsecToFiletime(startedAt.UnixNano())),
 	}
-	if err := writeJSONAtomic(filepath.Join(m.dataDir, "shared-server.json"), state); err != nil {
-		_ = terminateProcessTree(context.Background(), pid)
-		return err
+	if err := m.recordBackendJob(state, job); err != nil {
+		return errors.Join(err, stopUnpublishedBackend(job))
 	}
 	if m.logger != nil {
 		m.logger.Printf("shared app-server starting pid=%d port=%d", pid, m.config.SharedAppServerPort)

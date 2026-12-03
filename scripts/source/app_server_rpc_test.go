@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +19,7 @@ import (
 func TestAppServerCallStopsPromptlyWhenRecoveryIsCancelled(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	requestSeen := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+	server := newTestLoopbackServer(t, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		connection, err := upgrader.Upgrade(response, request, nil)
 		if err != nil {
 			return
@@ -72,4 +75,31 @@ func TestAppServerCallStopsPromptlyWhenRecoveryIsCancelled(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancelled app-server call remained blocked")
 	}
+}
+
+// Keep test listeners and the app-server's 256-port fallback search away
+// from the installed service's port, including when that service is stopped.
+func newTestLoopbackListener(t *testing.T) net.Listener {
+	t.Helper()
+	var err error
+	for range 32 {
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(20000))
+		var listener net.Listener
+		listener, err = net.Listen("tcp4", addr)
+		if err == nil {
+			return listener
+		}
+	}
+	t.Fatalf("could not bind an isolated test port: %v", err)
+	return nil
+}
+
+func newTestLoopbackServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	server := &httptest.Server{
+		Listener: newTestLoopbackListener(t),
+		Config:   &http.Server{Handler: handler},
+	}
+	server.Start()
+	return server
 }

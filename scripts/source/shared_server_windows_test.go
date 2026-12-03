@@ -10,11 +10,14 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestValidSharedServerEndpointAcceptsOnlyExpectedLoopbackPort(t *testing.T) {
@@ -93,10 +96,7 @@ func TestSharedServerPortPreflightClassifiesWindowsErrors(t *testing.T) {
 }
 
 func TestSharedServerPortPreflightDetectsOccupiedPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newTestLoopbackListener(t)
 	defer listener.Close()
 	port := listener.Addr().(*net.TCPAddr).Port
 	if err := checkSharedServerPort(port); !errors.Is(err, errSharedServerPortConflict) {
@@ -105,10 +105,7 @@ func TestSharedServerPortPreflightDetectsOccupiedPort(t *testing.T) {
 }
 
 func TestSelectAvailableSharedServerPortSkipsOccupiedPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newTestLoopbackListener(t)
 	defer listener.Close()
 	preferred := listener.Addr().(*net.TCPAddr).Port
 	selected, err := selectAvailableSharedServerPort(preferred)
@@ -124,10 +121,7 @@ func TestSelectAvailableSharedServerPortSkipsOccupiedPort(t *testing.T) {
 }
 
 func TestSelectAvailableSharedServerPortKeepsFreePreferredPort(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newTestLoopbackListener(t)
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
 	selected, err := selectAvailableSharedServerPort(port)
@@ -139,7 +133,7 @@ func TestSelectAvailableSharedServerPortKeepsFreePreferredPort(t *testing.T) {
 	}
 }
 
-func TestStopOwnedCleansAlternatePortWhenConfigRetainsPreferredPort(t *testing.T) {
+func TestStopOwnedRemovesGoneRootRecordOnAlternatePort(t *testing.T) {
 	dataDir := t.TempDir()
 	config := defaultConfig()
 	config.SharedAppServerPort = 49621
@@ -166,7 +160,7 @@ func TestStopOwnedCleansAlternatePortWhenConfigRetainsPreferredPort(t *testing.T
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("alternate-port state was not removed: %v", err)
+		t.Fatalf("stale record remains: %v", err)
 	}
 }
 
@@ -195,7 +189,7 @@ func TestStopOwnedDoesNotDependOnCurrentCodexHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("owned state tied to a previous Codex home was not removed: %v", err)
+		t.Fatalf("stale record remains: %v", err)
 	}
 }
 
@@ -300,22 +294,22 @@ func TestSharedServerStateMarksHiddenInheritedConsole(t *testing.T) {
 
 func TestSharedServerProcessCreationTimePreventsPIDReuse(t *testing.T) {
 	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
-	if !processCreationTimeMatches(now, now.Add(5*time.Second).Format(time.RFC3339Nano)) {
+	if !processCreationTimeMatches(now, now.Add(15*time.Second)) {
 		t.Fatal("a process created within the ownership tolerance was rejected")
 	}
-	if !processCreationTimeMatches(now, now.Add(-5*time.Second).Format(time.RFC3339Nano)) {
+	if !processCreationTimeMatches(now, now.Add(-15*time.Second)) {
 		t.Fatal("a process created within the negative ownership tolerance was rejected")
 	}
-	for _, creation := range []string{
-		now.Add(3 * time.Minute).Format(time.RFC3339Nano),
-		now.Add(-3 * time.Minute).Format(time.RFC3339Nano),
-		"not-a-timestamp",
+	for _, creation := range []time.Time{
+		now.Add(15*time.Second + time.Nanosecond),
+		now.Add(-15*time.Second - time.Nanosecond),
+		{},
 	} {
 		if processCreationTimeMatches(now, creation) {
 			t.Fatalf("PID reuse candidate was accepted: %q", creation)
 		}
 	}
-	if processCreationTimeMatches(time.Time{}, now.Format(time.RFC3339Nano)) {
+	if processCreationTimeMatches(time.Time{}, now) {
 		t.Fatal("legacy state without a creation timestamp was treated as owned")
 	}
 }
@@ -358,32 +352,60 @@ func TestSharedServerAdoptsStateFromOlderPluginRelease(t *testing.T) {
 	}
 }
 
-func TestStopOwnedRemovesStaleStateAfterOwnedProcessExits(t *testing.T) {
+func TestStoppedBackendRecordAllowsStartAfterRestart(t *testing.T) {
 	dataDir := t.TempDir()
-	manager := newSharedServerManager(defaultConfig(), dataDir, nil)
+	listener := newTestLoopbackListener(t)
+	config := defaultConfig()
+	config.SharedAppServerPort = listener.Addr().(*net.TCPAddr).Port
+	manager := newSharedServerManager(config, dataDir, nil)
 	manager.desktopRunning = func() bool { return false }
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := sharedServerState{
-		PID:            4_000_000,
-		Endpoint:       manager.Endpoint(),
-		CodexHome:      manager.codexHome,
-		Executable:     executable,
-		ExecutableHash: executableHash(executable),
-		Owner:          sharedServerOwner,
-		Version:        appVersion,
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+	root := exec.Command(executable, sharedServerStartArguments(manager.Endpoint(), "")...)
+	if err := root.Start(); err != nil {
+		t.Fatal(err)
 	}
+	handle, err := openSharedServerProcess(root.Process.Pid, 0)
+	if err != nil {
+		_ = root.Wait()
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	created, err := processCreatedAt(handle)
+	if waitErr := root.Wait(); waitErr != nil {
+		t.Fatal(waitErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := ownedStateFixture(t, manager, executable, root.Process.Pid)
+	state.StartedAt = time.Unix(0, created).UTC()
 	statePath := filepath.Join(dataDir, "shared-server.json")
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
+	// The new manager has only the on-disk record. The test keeps a process
+	// handle open so Windows can still return the exited root by PID.
 	if err := manager.StopOwned(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("cleanup after restart: %v", err)
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale owned state was not removed: %v", err)
+		t.Fatalf("cleanup left the stale record: %v", err)
+	}
+	if err := manager.start(executable); err != nil {
+		t.Fatalf("replacement backend could not start: %v", err)
+	}
+	defer func() {
+		if err := manager.StopOwned(context.Background()); err != nil {
+			t.Errorf("cleanup of replacement backend: %v", err)
+		}
+	}()
+	replacement, err := manager.readState()
+	if err != nil || replacement.PID == state.PID || replacement.StartedAt.IsZero() {
+		t.Fatalf("replacement record = %+v, err = %v", replacement, err)
 	}
 }
 
@@ -592,7 +614,7 @@ func TestCleanupSharedBackendFallsBackWhenConfigIsCorrupt(t *testing.T) {
 	}
 
 	if err := cleanupSharedBackend(context.Background(), dataDir); err != nil {
-		t.Fatalf("fallback cleanup failed: %v", err)
+		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(configPath); err != nil || string(data) != string(corrupt) {
 		t.Fatalf("fallback cleanup changed the corrupt config: data=%q err=%v", data, err)
@@ -605,7 +627,7 @@ func TestCleanupSharedBackendFallsBackWhenConfigIsCorrupt(t *testing.T) {
 		t.Fatalf("environment ownership backup was not consumed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "shared-server.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("owned shared-server state was not removed: %v", err)
+		t.Fatalf("fallback cleanup left the stale record: %v", err)
 	}
 }
 
@@ -682,7 +704,7 @@ func TestStartupSharedServerStateFailsOpenForDeadOwnedProcess(t *testing.T) {
 		t.Fatalf("startup did not fail open through the main startup gate: %+v", result)
 	}
 	if result.CleanupErr != nil {
-		t.Fatalf("startup fail-open cleanup failed: %v", result.CleanupErr)
+		t.Fatalf("startup fail-open cleanup: %v", result.CleanupErr)
 	}
 	loaded, err := loadOrCreateConfig(configPath)
 	if err != nil {
@@ -692,7 +714,7 @@ func TestStartupSharedServerStateFailsOpenForDeadOwnedProcess(t *testing.T) {
 		t.Fatal("startup fail-open did not persist shared mode disabled")
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dead owned state was not removed: %v", err)
+		t.Fatalf("startup fail-open cleanup left the stale record: %v", err)
 	}
 }
 

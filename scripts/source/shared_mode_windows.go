@@ -50,12 +50,16 @@ var startupSharedServerOwnershipProbe = func(ctx context.Context, manager *share
 	return manager.ownsProcess(ctx, state)
 }
 
-// StopOwned uses these variables so its final checks can be tested without
-// terminating a real process.
-var stopOwnedOwnershipProbe = func(ctx context.Context, manager *sharedServerManager, state sharedServerState) bool {
-	return manager.ownsProcess(ctx, state)
-}
-var stopOwnedTerminate = terminateProcessTree
+// Cleanup tests can check the ordering without terminating their own process.
+var stopOwnedOwnershipProbe = sharedServerProcessMatches
+var stopOwnedTerminate = terminateVerifiedProcessTree
+
+// sharedServerHasClients reports whether another process is connected to the
+// server. Tests replace it so they never depend on real connections.
+var sharedServerHasClients = liveSharedServerHasClients
+
+// Once termination starts, allow time for Windows to finish the process tree.
+const stopOwnedTerminateTimeout = 5 * time.Second
 
 var startupSharedServerEndpointProbe = func(ctx context.Context, endpoint string) error {
 	manager := &sharedServerManager{endpoint: endpoint}
@@ -325,12 +329,49 @@ func cleanupSharedBackendWithoutConfig(ctx context.Context, dataDir string) erro
 	return manager.CleanupIfUnused(ctx)
 }
 
-func (m *sharedServerManager) shouldDeferStopForDesktop() bool {
-	if m == nil || !m.desktopIsRunning() {
+func (m *sharedServerManager) shouldDeferStop() bool {
+	if m == nil {
 		return false
 	}
 	state, err := m.readState()
-	return err == nil && m.sharedServerStateOwnedForCleanup(state) && processIsRunning(state.PID)
+	return err == nil && m.sharedServerStateOwnedForCleanup(state) && m.liveServerInUse(state)
+}
+
+// liveServerInUse keeps a running server while Desktop is open or another
+// program, such as a command-line client, is connected to it. If connections
+// cannot be read, assume the server is in use.
+func (m *sharedServerManager) liveServerInUse(state sharedServerState) bool {
+	if !processIsRunning(state.PID) {
+		return false
+	}
+	if m.desktopIsRunning() {
+		return true
+	}
+	connected, err := sharedServerHasClients(endpointPort(state.Endpoint), state.PID)
+	return err != nil || connected
+}
+
+func liveSharedServerHasClients(port, serverPID int) (bool, error) {
+	if err := procGetExtendedTCPTable.Find(); err != nil {
+		return false, err
+	}
+	connections, err := establishedIPv4Connections()
+	if err != nil {
+		return false, err
+	}
+	return connectionsIncludeClient(connections, port, serverPID, os.Getpid()), nil
+}
+
+// connectionsIncludeClient looks for the client's end of a connection. It
+// ignores the server and this program's own health checks.
+func connectionsIncludeClient(connections []transportConnection, port, serverPID, selfPID int) bool {
+	for _, c := range connections {
+		owner := int(c.OwningProcess)
+		if c.RemoteAddress == "127.0.0.1" && c.RemotePort == port && owner != serverPID && owner != selfPID {
+			return true
+		}
+	}
+	return false
 }
 
 // hasOwnedCleanupArtifacts is intentionally stricter than checking whether a
@@ -372,7 +413,7 @@ func (m *sharedServerManager) CleanupIfUnused(ctx context.Context) error {
 	if m == nil || !m.hasOwnedCleanupArtifacts() {
 		return nil
 	}
-	if m.shouldDeferStopForDesktop() {
+	if m.shouldDeferStop() {
 		return errSharedServerMigrationDeferred
 	}
 	_, environmentErr := restoreOwnedSharedEnvironment(m.dataDir, m.ownedLegacyEndpoints(ctx)...)
@@ -434,8 +475,8 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 	if !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if m.desktopIsRunning() && processIsRunning(state.PID) {
-		// Do not terminate a live server while Desktop may still be using it.
+	if m.liveServerInUse(state) {
+		// Do not terminate a live server that Desktop or another client may be using.
 		return errSharedServerMigrationDeferred
 	}
 	if processIsRunning(state.PID) {
@@ -448,20 +489,41 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 		if state.StartedAt.IsZero() {
 			return errSharedServerOwnershipUnknown
 		}
-		if !stopOwnedOwnershipProbe(ctx, m, state) {
+		handle, verified := openOwnedSharedServerProcess(ctx, state)
+		if !verified {
 			return errSharedServerOwnershipUnknown
 		}
+		defer windows.CloseHandle(handle)
 		if !executableMatchesNow(state) {
 			// Drop the stale entry so later checks do not reach this point again
 			// and reread the whole file each time.
 			resetExecutableHashCache()
 			return errSharedServerOwnershipUnknown
 		}
-		if err := stopOwnedTerminate(ctx, state.PID); err != nil {
+		// The checks above can take seconds, so make sure nothing started using
+		// the server in the meantime.
+		if m.liveServerInUse(state) {
+			return errSharedServerMigrationDeferred
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+		err := m.terminateOwnedBackend(terminateCtx, state, handle)
+		cancel()
+		if err != nil {
+			return err
+		}
+	} else {
+		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+		err := m.terminateOwnedBackend(terminateCtx, state, 0)
+		cancel()
+		if err != nil {
 			return err
 		}
 	}
 	_ = os.Remove(filepath.Join(m.dataDir, "shared-server.json"))
+	m.forgetBackendJob(state)
 	return nil
 }
 
@@ -590,11 +652,13 @@ func restoreOwnedSharedEnvironment(dataDir string, legacyEndpoints ...string) (s
 	return sharedEnvironmentResult{Restored: !changedByUser, ChangedByUser: changedByUser}, nil
 }
 
-var readUserEnvironment = readRegistryUserEnvironment
-var writeUserEnvironment = writeRegistryUserEnvironment
-var restoreUserEnvironment = restoreRegistryUserEnvironment
+var (
+	readUserEnvironment    = readPersistentUserEnvironment
+	writeUserEnvironment   = writePersistentUserEnvironment
+	restoreUserEnvironment = restorePersistentUserEnvironment
+)
 
-func readRegistryUserEnvironment(name string) (string, bool, error) {
+func readPersistentUserEnvironment(name string) (string, bool, error) {
 	key, err := registry.OpenKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		return "", false, nil
@@ -613,7 +677,7 @@ func readRegistryUserEnvironment(name string) (string, bool, error) {
 	return value, true, nil
 }
 
-func writeRegistryUserEnvironment(name, value string) error {
+func writePersistentUserEnvironment(name, value string) error {
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -622,7 +686,7 @@ func writeRegistryUserEnvironment(name, value string) error {
 	return key.SetStringValue(name, value)
 }
 
-func restoreRegistryUserEnvironment(name, value string, present bool) error {
+func restorePersistentUserEnvironment(name, value string, present bool) error {
 	key, err := registry.OpenKey(registry.CURRENT_USER, userEnvironmentSubKey, registry.SET_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
 		if !present {
@@ -643,9 +707,7 @@ func restoreRegistryUserEnvironment(name, value string, present bool) error {
 	return nil
 }
 
-// userEnvironmentSubKey is the HKCU key holding persistent user environment
-// variables. Tests point it at a private scratch key so they never write to the
-// live user environment.
+// Tests redirect the native registry functions to a scratch key.
 var userEnvironmentSubKey = `Environment`
 
 // broadcastEnvironmentChange is replaceable so tests do not notify every

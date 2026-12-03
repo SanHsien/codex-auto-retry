@@ -53,6 +53,8 @@ func (root sessionRoot) scanDirectories() []string {
 	return directories
 }
 
+const cursorRefreshInterval = time.Hour
+
 func scanSessionDirectory(directory string, root sessionRoot, state *RuntimeState, now time.Time, baseline bool, events *[]scannedEvent) error {
 	return filepath.WalkDir(directory, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -87,8 +89,12 @@ func scanSessionDirectory(directory string, root sessionRoot, state *RuntimeStat
 			return nil
 		}
 		if info.Size() == cursor.Offset {
-			cursor.LastSeen = now
-			state.Files[key] = cursor
+			// LastSeen is only used to remove old cursors. Updating it on every
+			// scan would rewrite all of state.json every few seconds.
+			if now.Sub(cursor.LastSeen) >= cursorRefreshInterval {
+				cursor.LastSeen = now
+				state.Files[key] = cursor
+			}
 			return nil
 		}
 		newEvents, nextOffset, err := readAppendedEvents(path, cursor.Offset, threadID, root, mirrored)

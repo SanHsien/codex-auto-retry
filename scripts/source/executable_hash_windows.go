@@ -20,14 +20,28 @@ import (
 // Tests replace this function to count full-file reads.
 var hashExecutableFile = hashFileContents
 
-// executableIdentity changes when a file is replaced or written. changeTime
+// fileIdentity changes when a file is replaced or written. changeTime
 // also moves when a writer restores the size and last write time.
-type executableIdentity struct {
-	volume     uint32
-	fileIndex  uint64
+type fileIdentity struct {
+	id         fileIDInfo
 	size       uint64
 	lastWrite  int64
 	changeTime int64
+}
+
+// These structures match the Windows FILE_ID_INFO and FILE_STANDARD_INFO layouts.
+type fileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
+}
+
+type fileStandardInfo struct {
+	AllocationSize int64
+	EndOfFile      int64
+	NumberOfLinks  uint32
+	DeletePending  byte
+	Directory      byte
+	_              uint16
 }
 
 // fileBasicInfo matches the Windows FILE_BASIC_INFO layout.
@@ -45,7 +59,7 @@ type fileBasicInfo struct {
 var executableHashCache struct {
 	sync.Mutex
 	path     string
-	identity executableIdentity
+	identity fileIdentity
 	hash     string
 }
 
@@ -53,26 +67,35 @@ func resetExecutableHashCache() {
 	executableHashCache.Lock()
 	defer executableHashCache.Unlock()
 	executableHashCache.path = ""
-	executableHashCache.identity = executableIdentity{}
+	executableHashCache.identity = fileIdentity{}
 	executableHashCache.hash = ""
 }
 
-func readExecutableIdentity(file *os.File) (executableIdentity, error) {
+var queryFileInformation = windows.GetFileInformationByHandleEx
+
+func readFileIdentity(file *os.File) (fileIdentity, error) {
 	handle := windows.Handle(file.Fd())
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		return executableIdentity{}, err
+	var id fileIDInfo
+	if err := queryFileInformation(
+		handle, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)),
+	); err != nil {
+		return fileIdentity{}, err
+	}
+	var standard fileStandardInfo
+	if err := queryFileInformation(
+		handle, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&standard)), uint32(unsafe.Sizeof(standard)),
+	); err != nil {
+		return fileIdentity{}, err
 	}
 	var basic fileBasicInfo
-	if err := windows.GetFileInformationByHandleEx(
+	if err := queryFileInformation(
 		handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)),
 	); err != nil {
-		return executableIdentity{}, err
+		return fileIdentity{}, err
 	}
-	return executableIdentity{
-		volume:     info.VolumeSerialNumber,
-		fileIndex:  uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow),
-		size:       uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow),
+	return fileIdentity{
+		id:         id,
+		size:       uint64(standard.EndOfFile),
 		lastWrite:  basic.LastWriteTime,
 		changeTime: basic.ChangeTime,
 	}, nil
@@ -92,7 +115,7 @@ func cachedExecutableHash(path string) string {
 
 	executableHashCache.Lock()
 	defer executableHashCache.Unlock()
-	before, err := readExecutableIdentity(file)
+	before, err := readFileIdentity(file)
 	if err != nil {
 		// Without an identity there is no safe way to reuse a hash.
 		return hashExecutableFile(file)
@@ -104,7 +127,7 @@ func cachedExecutableHash(path string) string {
 	if hash == "" {
 		return ""
 	}
-	if after, err := readExecutableIdentity(file); err == nil && after == before {
+	if after, err := readFileIdentity(file); err == nil && after == before {
 		executableHashCache.path = key
 		executableHashCache.identity = before
 		executableHashCache.hash = hash
@@ -140,7 +163,7 @@ func accountExecutableHash(ctx context.Context, path string, fresh bool) string 
 		}
 		defer executableHashCache.Unlock()
 	}
-	before, err := readExecutableIdentity(file)
+	before, err := readFileIdentity(file)
 	if err != nil || ctx.Err() != nil {
 		return ""
 	}
@@ -151,7 +174,7 @@ func accountExecutableHash(ctx context.Context, path string, fresh bool) string 
 	stop := context.AfterFunc(ctx, func() { _ = file.Close() })
 	defer stop()
 	hash := hashAccountExecutableFile(ctx, file)
-	after, err := readExecutableIdentity(file)
+	after, err := readFileIdentity(file)
 	if hash == "" || err != nil || after != before || ctx.Err() != nil {
 		return ""
 	}

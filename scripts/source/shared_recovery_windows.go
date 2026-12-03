@@ -36,7 +36,7 @@ func recordSharedUnavailable(dataDir, reason string) error {
 // Only the worker performs automatic preparation, serialized with its normal
 // cleanup tick. Requests expire so a launch that fell back cannot wake later.
 func (d *daemon) processSharedRecovery(ctx context.Context, now time.Time) {
-	path := filepath.Join(d.dataDir, "shared-recovery-request.json")
+	path := filepath.Join(d.dataDir, sharedRecoveryRequestFile)
 	info, err := os.Stat(path)
 	if err != nil {
 		return

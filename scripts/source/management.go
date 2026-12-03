@@ -92,6 +92,7 @@ type managementService struct {
 	statePath    string
 	statusPath   string
 	mu           sync.Mutex
+	stateCache   stateSnapshotCache
 	accountHooks accountSwitchHooks
 }
 
@@ -122,7 +123,7 @@ func (m *managementService) snapshotLocked(now time.Time) (ManagementSnapshot, e
 	if err != nil {
 		return ManagementSnapshot{}, err
 	}
-	state, err := loadState(m.statePath)
+	threads, err := m.stateCache.loadThreads(m.statePath)
 	if err != nil {
 		return ManagementSnapshot{}, err
 	}
@@ -135,7 +136,7 @@ func (m *managementService) snapshotLocked(now time.Time) (ManagementSnapshot, e
 	processRunning := statusFound && processOwnsRuntime(status.PID, m.dataDir)
 	heartbeatStale := !statusFound || !processRunning || status.LastScanAt.IsZero() || now.Sub(status.LastScanAt) > staleAfter
 	running := statusFound && status.Running && !heartbeatStale
-	retries := managedRetries(state, now, uiLanguage(m.dataDir))
+	retries := managedRetries(threads, now, uiLanguage(m.dataDir))
 	visibleRetries := retries[:0]
 	pending, active, stopped := 0, 0, 0
 	for _, retry := range retries {
@@ -519,9 +520,9 @@ func quotaResetOrEmpty(thread ThreadState, now time.Time) string {
 	return ""
 }
 
-func managedRetries(state RuntimeState, now time.Time, language string) []ManagedRetry {
+func managedRetries(threads map[string]ThreadState, now time.Time, language string) []ManagedRetry {
 	retries := make([]ManagedRetry, 0)
-	for threadID, thread := range state.Threads {
+	for threadID, thread := range threads {
 		if thread.Pending != nil {
 			remaining := int64(0)
 			if duration := thread.Pending.DueAt.Sub(now); duration > 0 {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -165,4 +166,19 @@ func visibleWindowTitles() []string {
 	})
 	enumWindows.Call(callback, 0)
 	return titles
+}
+
+func terminateProcessTree(ctx context.Context, pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid process id: %d", pid)
+	}
+	command := exec.CommandContext(ctx, "taskkill.exe", "/PID", strconv.Itoa(pid), "/T", "/F")
+	command.Stdin = nil
+	command.Stdout = nil
+	command.Stderr = nil
+	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	if err := command.Run(); err != nil && processIsRunning(pid) {
+		return fmt.Errorf("terminate process tree %d: %w", pid, err)
+	}
+	return nil
 }

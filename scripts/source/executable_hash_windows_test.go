@@ -10,6 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // countExecutableReads replaces the full-file hash with a counting wrapper and
@@ -41,6 +44,31 @@ func writeExecutableFixture(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExecutableHashRereadsWhenFileIDIsUnavailable(t *testing.T) {
+	reads := countExecutableReads(t)
+	path := filepath.Join(t.TempDir(), "backend.exe")
+	writeExecutableFixture(t, path, "old")
+	old := cachedExecutableHash(path)
+	if old == "" || cachedExecutableHash(path) != old || reads() != 1 {
+		t.Fatal("failed to prime the executable hash cache")
+	}
+
+	query := queryFileInformation
+	t.Cleanup(func() { queryFileInformation = query })
+	queryFileInformation = func(handle windows.Handle, class uint32, out *byte, size uint32) error {
+		if class == windows.FileIdInfo {
+			return windows.ERROR_NOT_SUPPORTED
+		}
+		return query(handle, class, out, size)
+	}
+	writeExecutableFixture(t, path, "new")
+	want := executableHash(path)
+	before := reads()
+	if got := cachedExecutableHash(path); got != want || got == old || reads() != before+1 {
+		t.Fatalf("file-ID failure reused a stale hash: got %q, want %q, full reads %d", got, want, reads())
 	}
 }
 
@@ -203,11 +231,11 @@ func TestStopOwnedRereadsExecutableBeforeTermination(t *testing.T) {
 			t.Cleanup(func() {
 				stopOwnedOwnershipProbe, stopOwnedTerminate = originalProbe, originalTerminate
 			})
-			stopOwnedOwnershipProbe = func(context.Context, *sharedServerManager, sharedServerState) bool {
+			stopOwnedOwnershipProbe = func(context.Context, windows.Handle, sharedServerState) bool {
 				return true
 			}
 			terminated := 0
-			stopOwnedTerminate = func(context.Context, int) error {
+			stopOwnedTerminate = func(context.Context, windows.Handle) error {
 				terminated++
 				return nil
 			}
@@ -261,5 +289,47 @@ func TestExecutableChangedWhileHashingIsNotCached(t *testing.T) {
 	hashExecutableFile = counting
 	if got := cachedExecutableHash(path); got == stale || got != executableHash(path) || reads() != 3 {
 		t.Fatalf("hash from a changing file was reused: stale=%q got=%q reads=%d", stale, got, reads())
+	}
+}
+
+func TestFileIdentityUsesFullVolumeSerialAndFileID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codex.exe")
+	writeExecutableFixture(t, path, "codex")
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	query := queryFileInformation
+	t.Cleanup(func() { queryFileInformation = query })
+	var id fileIDInfo
+	queryFileInformation = func(handle windows.Handle, class uint32, out *byte, size uint32) error {
+		if class != windows.FileIdInfo {
+			return query(handle, class, out, size)
+		}
+		if size != 24 {
+			t.Fatalf("FILE_ID_INFO buffer size = %d, want 24", size)
+		}
+		*(*fileIDInfo)(unsafe.Pointer(out)) = id
+		return nil
+	}
+	get := func() fileIdentity {
+		t.Helper()
+		identity, err := readFileIdentity(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return identity
+	}
+	original := get()
+	id.FileID[15] = 1
+	differentID := get()
+	if differentID == original {
+		t.Fatal("high bits of the file ID were ignored")
+	}
+	id.VolumeSerialNumber = 1 << 40
+	if get() == differentID {
+		t.Fatal("high bits of the volume serial were ignored")
 	}
 }

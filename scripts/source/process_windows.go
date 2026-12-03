@@ -9,9 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -31,17 +31,286 @@ func hiddenInheritedConsoleAttributes() *syscall.SysProcAttr {
 	}
 }
 
-func terminateProcessTree(ctx context.Context, pid int) error {
-	if pid <= 0 {
-		return fmt.Errorf("invalid process id: %d", pid)
+var procResumeBackend = modTransportNTDLL.NewProc("NtResumeProcess")
+
+// Start suspended so the backend cannot create a child before it joins the
+// job. If the manager exits during readiness checks, Windows cleans up the
+// unpublished backend. Publishing clears that flag so the backend can be adopted.
+func startProcessInJob(command *exec.Cmd) (windows.Handle, time.Time, error) {
+	if err := procResumeBackend.Find(); err != nil {
+		return 0, time.Time{}, err
 	}
-	command := exec.CommandContext(ctx, "taskkill.exe", "/PID", strconv.Itoa(pid), "/T", "/F")
-	command.Stdin = nil
-	command.Stdout = nil
-	command.Stderr = nil
-	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	if err := command.Run(); err != nil && processIsRunning(pid) {
-		return fmt.Errorf("terminate process tree %d: %w", pid, err)
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if err := setBackendJobKillOnClose(job, true); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, time.Time{}, err
+	}
+	command.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	if err := command.Start(); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, time.Time{}, err
+	}
+	abort := func(err error) (windows.Handle, time.Time, error) {
+		_ = windows.CloseHandle(job)
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return 0, time.Time{}, err
+	}
+	handle, err := openSharedServerProcess(command.Process.Pid, windows.PROCESS_TERMINATE|windows.PROCESS_SET_QUOTA|windows.PROCESS_SUSPEND_RESUME)
+	if err != nil {
+		return abort(err)
+	}
+	defer windows.CloseHandle(handle)
+	created, err := processCreatedAt(handle)
+	if err != nil {
+		return abort(err)
+	}
+	if err := windows.AssignProcessToJobObject(job, handle); err != nil {
+		return abort(err)
+	}
+	status, _, _ := procResumeBackend.Call(uintptr(handle))
+	if status != 0 {
+		return abort(windows.NTStatus(status))
+	}
+	return job, time.Unix(0, created).UTC(), nil
+}
+
+func setBackendJobKillOnClose(job windows.Handle, enabled bool) error {
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if enabled {
+		limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	}
+	_, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	return err
+}
+
+func terminateBackendJob(ctx context.Context, job windows.Handle) error {
+	if err := windows.TerminateJobObject(job, 1); err != nil {
+		return err
+	}
+	// Job handles are not signaled for explicit termination. Check accounting
+	// before deleting the record so a retry cannot start over a live listener.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		active, err := backendJobActiveProcesses(job)
+		if err != nil || active == 0 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func backendJobActiveProcesses(job windows.Handle) (uint32, error) {
+	var accounting struct {
+		UserTime, KernelTime, PeriodUserTime, PeriodKernelTime           int64
+		PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses uint32
+	}
+	err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil)
+	return accounting.ActiveProcesses, err
+}
+
+func processHandleRunning(handle windows.Handle) (bool, error) {
+	result, err := windows.WaitForSingleObject(handle, 0)
+	if err != nil {
+		return false, err
+	}
+	switch result {
+	case uint32(windows.WAIT_TIMEOUT):
+		return true, nil
+	case windows.WAIT_OBJECT_0:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected process wait result: %d", result)
+	}
+}
+
+type treeProcess struct {
+	handle  windows.Handle
+	pid     uint32
+	created int64
+}
+
+// Retained handles keep the verified parent identities stable across snapshots.
+func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) (result error) {
+	pid, err := windows.GetProcessId(root)
+	if err != nil {
+		return err
+	}
+	created, err := processCreatedAt(root)
+	if err != nil {
+		return err
+	}
+	tree := []treeProcess{{handle: root, pid: pid, created: created}}
+	parents := map[uint32]uint32{pid: 0}
+	defer func() {
+		for _, child := range tree[1:] {
+			_ = windows.CloseHandle(child.handle)
+		}
+	}()
+	defer func() {
+		if result == nil {
+			return
+		}
+		// A scan or termination can fail while processes are exiting. The
+		// record can be removed once every retained handle has signaled exit.
+		for _, process := range tree {
+			if err := waitForProcessExit(ctx, process.handle); err != nil {
+				return
+			}
+		}
+		result = nil
+	}()
+	const maxPasses = 8
+	for pass := 0; pass < maxPasses; pass++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		children, err := snapshotVerifiedTreeChildren()
+		if err != nil {
+			return err
+		}
+		before := len(tree)
+		for i := 0; i < len(tree); i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, childPID := range children[tree[i].pid] {
+				if parentPID, seen := parents[childPID]; seen {
+					if parentPID != tree[i].pid {
+						return fmt.Errorf("snapshot parent changed for process %d", childPID)
+					}
+					continue
+				}
+				child, err := openVerifiedChild(tree[i], childPID)
+				if err != nil {
+					return fmt.Errorf("verify backend descendant %d: %w", childPID, err)
+				}
+				parents[childPID] = tree[i].pid
+				tree = append(tree, child)
+			}
+		}
+		if pass > 0 && len(tree) == before {
+			break
+		}
+		if pass == maxPasses-1 {
+			return errors.New("backend process snapshots did not stabilize")
+		}
+	}
+	// Stop deepest descendants first. Keep the root available for retry when
+	// a branch cannot be verified or stopped. Once cleanup starts, the root
+	// may exit on its own in response to losing a child.
+	for i := len(tree) - 1; i >= 1; i-- {
+		if err := terminateProcessHandle(ctx, tree[i].handle); err != nil {
+			return fmt.Errorf("stop backend process %d: %w", tree[i].pid, err)
+		}
+	}
+	return terminateProcessHandle(ctx, root)
+}
+
+var snapshotVerifiedTreeChildren = snapshotProcessChildren
+
+func snapshotProcessChildren() (map[uint32][]uint32, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(snapshot)
+	children := make(map[uint32][]uint32)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID != 0 {
+			children[entry.ParentProcessID] = append(children[entry.ParentProcessID], entry.ProcessID)
+		}
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return nil, err
+	}
+	return children, nil
+}
+
+func openVerifiedChild(parent treeProcess, pid uint32) (treeProcess, error) {
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return treeProcess{}, err
+	}
+	child, err := verifyChildHandle(parent, pid, handle)
+	if child.handle == 0 {
+		_ = windows.CloseHandle(handle)
+	}
+	return child, err
+}
+
+func verifyChildHandle(parent treeProcess, pid uint32, handle windows.Handle) (treeProcess, error) {
+	created, err := processCreatedAt(handle)
+	if err != nil {
+		return treeProcess{}, err
+	}
+	if created <= parent.created {
+		return treeProcess{}, errors.New("descendant creation time does not follow its parent")
+	}
+	var info windows.PROCESS_BASIC_INFORMATION
+	if err := windows.NtQueryInformationProcess(handle, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil); err != nil {
+		return treeProcess{}, err
+	}
+	if info.InheritedFromUniqueProcessId != uintptr(parent.pid) {
+		return treeProcess{}, errors.New("descendant parent PID changed")
+	}
+	return treeProcess{handle: handle, pid: pid, created: created}, nil
+}
+
+func processCreatedAt(handle windows.Handle) (int64, error) {
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil {
+		return 0, err
+	}
+	if created == (windows.Filetime{}) {
+		return 0, errors.New("process creation time is unavailable")
+	}
+	return created.Nanoseconds(), nil
+}
+
+var terminateTreeProcess = windows.TerminateProcess
+
+func terminateProcessHandle(ctx context.Context, handle windows.Handle) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	running, err := processHandleRunning(handle)
+	if err != nil || !running {
+		return err
+	}
+	terminateErr := terminateTreeProcess(handle, 1)
+	if terminateErr != nil && !errors.Is(terminateErr, windows.ERROR_ACCESS_DENIED) {
+		return terminateErr
+	}
+	// TerminateProcess can return ACCESS_DENIED while the process is already
+	// exiting. Its handle may not be signaled until that exit completes.
+	if err := waitForProcessExit(ctx, handle); err != nil {
+		return errors.Join(terminateErr, err)
+	}
+	return nil
+}
+
+func waitForProcessExit(ctx context.Context, handle windows.Handle) error {
+	deadline, _ := ctx.Deadline() // Cleanup and migration bound the tree wait.
+	remaining := max(time.Until(deadline), 0)
+	waitMillis := (remaining + time.Millisecond - 1) / time.Millisecond
+	result, err := windows.WaitForSingleObject(handle, uint32(waitMillis))
+	if err != nil {
+		return err
+	}
+	if result != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("waiting for process termination: result %d", result)
 	}
 	return nil
 }
@@ -82,13 +351,28 @@ func queryCodexDesktopRunning() bool {
 	defer windows.CloseHandle(snapshot)
 	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), "ChatGPT.exe") {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if !strings.EqualFold(name, "ChatGPT.exe") && !strings.EqualFold(name, "Codex.exe") {
 			continue
 		}
 		path, ok := processExecutablePath(entry.ProcessID)
-		if !ok || isCodexDesktopExecutable(path) {
+		if isCodexDesktopProcess(name, path, ok) {
 			return true
 		}
+	}
+	return false
+}
+
+// isCodexDesktopProcess recognizes both names the Desktop main program has
+// used. Codex.exe is also the name of the command-line tool and app-server, so
+// it counts only in an "app" folder, as in install.ps1. If the path cannot be
+// read, assume Desktop is open, so cleanup waits.
+func isCodexDesktopProcess(name, path string, pathKnown bool) bool {
+	switch {
+	case strings.EqualFold(name, "ChatGPT.exe"):
+		return !pathKnown || isCodexDesktopExecutable(path)
+	case strings.EqualFold(name, "Codex.exe"):
+		return !pathKnown || strings.HasSuffix(strings.ToLower(filepath.Clean(path)), `\app\codex.exe`)
 	}
 	return false
 }
