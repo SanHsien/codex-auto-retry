@@ -57,14 +57,17 @@ func TestRound6CorruptSwitchStatus(t *testing.T) {
 					t.Errorf("queue must honor the recovered deadline: %v", err)
 				}
 				time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+			} else if status.Outcome != "unknown" || status.UpdatedAt == nil || status.Deadline == nil ||
+				status.Deadline.Sub(*status.UpdatedAt) != 75*time.Second {
+				t.Errorf("fresh recovery window was not recorded: %+v", status)
 			}
 			for range 2 {
 				if err := d.tick(context.Background(), time.Now()); err != nil {
 					t.Fatalf("daemon could not continue: %v", err)
 				}
 			}
-			if _, err := queueControlCommand(m.commandDir, commandRescanInterrupted, "", time.Now()); err != nil {
-				t.Errorf("queue did not recover: %v", err)
+			if _, err := queueControlCommand(m.commandDir, commandRescanInterrupted, "", time.Now()); (err == nil) != recoverDeadline {
+				t.Errorf("queue acceptance did not match the deadline: %v", err)
 			}
 			archives, err := filepath.Glob(path + ".corrupt-*")
 			if err != nil || len(archives) != 1 {
@@ -180,16 +183,19 @@ func TestRound6BrowserFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if mode == "descendant" || mode == "success" {
+	if mode == "descendant" || mode == "success" || mode == "failure" {
 		child := exec.Command(os.Args[0], "-test.run=^TestRound6BrowserFixture$")
 		child.Env = append(os.Environ(), "CAR_ROUND6_BROWSER_MODE=child")
-		if mode == "success" {
+		if mode != "descendant" {
 			if err := child.Start(); err != nil {
 				t.Fatal(err)
 			}
 			defer child.Process.Release()
 			for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
 				if data, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && string(data) == strconv.Itoa(child.Process.Pid) {
+					if mode == "failure" {
+						os.Exit(9)
+					}
 					return
 				}
 			}

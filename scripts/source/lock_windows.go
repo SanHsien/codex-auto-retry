@@ -3,9 +3,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -72,18 +74,60 @@ func acquireAccountRetryLock(dataDir string, exclusive bool) (*os.File, error) {
 	return file, nil
 }
 
+// Keep the deadline until the file can be read again, even after it expires.
+// Otherwise each check of a persistently damaged file starts a new window.
+var accountSwitchMemoryDeadlines sync.Map // status path -> time.Time
+
 func checkAccountDispatchDeadline(dataDir string) error {
 	path := accountSwitchStatusPath(dataDir)
 	status, _, err := loadAccountSwitchStatus(path)
+	detectedAt := time.Now().UTC()
+	if saved, ok := accountSwitchMemoryDeadlines.Load(path); ok {
+		if detectedAt.Before(saved.(time.Time)) {
+			return errAccountRetryLockBusy
+		}
+		if err != nil && status.Deadline == nil {
+			return nil
+		}
+		if err == nil {
+			accountSwitchMemoryDeadlines.Delete(path)
+		}
+	}
 	if err != nil {
-		// Retry readers share the dispatch lock. Only one may archive and
-		// repair the status, while all can enforce any recoverable deadline.
-		if repair, err := acquireInstanceLock(path + ".repair.lock"); err == nil {
+		// Retry readers share the dispatch lock. Serialize repairs across
+		// processes and reread in case another reader already repaired it.
+		repair, lockErr := acquireInstanceLock(path + ".repair.lock")
+		if errors.Is(lockErr, windows.ERROR_SHARING_VIOLATION) {
+			return errAccountRetryLockBusy
+		}
+		var metadata accountSwitchRecoveryMetadata
+		if lockErr == nil {
 			defer repair.Close()
-			current, metadata, readErr := loadAccountSwitchStatus(path)
-			status = current
-			if readErr != nil && status.Deadline != nil {
-				logAccountSwitchStatusRecovery(dataDir, quarantineAccountSwitchStatus(path, metadata, status))
+			status, metadata, err = loadAccountSwitchStatus(path)
+		}
+		if err != nil {
+			missingDeadline := status.Deadline == nil
+			if missingDeadline {
+				deadline := detectedAt.Add(accountSwitchRPCTimeout)
+				status.UpdatedAt, status.Deadline = &detectedAt, &deadline
+			}
+			var archiveErr error
+			writeErr := lockErr
+			if lockErr == nil {
+				archiveErr = archiveAccountSwitchStatus(path, metadata)
+				writeErr = writeJSONAtomic(path, status)
+			}
+			if writeErr != nil {
+				deadline, loaded := accountSwitchMemoryDeadlines.LoadOrStore(path, *status.Deadline)
+				if !loaded {
+					logAccountSwitchStatusRecovery(dataDir, archiveErr, writeErr)
+				}
+				if missingDeadline {
+					saved := deadline.(time.Time)
+					status.Deadline = &saved
+				}
+			} else {
+				logAccountSwitchStatusRecovery(dataDir, archiveErr, nil)
 			}
 		}
 	}

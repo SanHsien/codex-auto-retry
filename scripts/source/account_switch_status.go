@@ -46,8 +46,7 @@ func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
 	return status
 }
 
-// An error identifies a record that needs quarantine. The returned fallback
-// retains the original deadline or derives one from the available timestamps.
+// An error identifies a record that needs quarantine. Keep any saved deadline.
 func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRecoveryMetadata, error) {
 	var metadata accountSwitchRecoveryMetadata
 	file, err := os.Open(path)
@@ -102,23 +101,9 @@ func corruptAccountSwitchStatus(data []byte, info os.FileInfo, err error) (accou
 	if data != nil {
 		metadata.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
 	}
-	return recoverAccountSwitchStatus(data, metadata.ModifiedAt), metadata, err
-}
-
-func recoverAccountSwitchStatus(data []byte, modifiedAt *time.Time) accountSwitchStatus {
 	status := accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusCorrupt}
 	readAccountSwitchTimestamps(data, &status)
-	if status.Deadline == nil {
-		reference := status.UpdatedAt
-		if reference == nil {
-			reference = modifiedAt
-		}
-		if reference != nil && !reference.IsZero() {
-			deadline := reference.Add(accountSwitchRPCTimeout)
-			status.Deadline = &deadline
-		}
-	}
-	return status
+	return status, metadata, err
 }
 
 func readAccountSwitchTimestamps(data []byte, status *accountSwitchStatus) {
@@ -148,8 +133,8 @@ func readAccountSwitchTimestamps(data []byte, status *accountSwitchStatus) {
 	}
 }
 
-// Save only the recovery metadata, then atomically replace the active record.
-func quarantineAccountSwitchStatus(path string, metadata accountSwitchRecoveryMetadata, status accountSwitchStatus) error {
+// Save only recovery metadata. Repair the active status even if this fails.
+func archiveAccountSwitchStatus(path string, metadata accountSwitchRecoveryMetadata) error {
 	archive, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".corrupt-*")
 	if err != nil {
 		return err
@@ -166,13 +151,16 @@ func quarantineAccountSwitchStatus(path string, metadata accountSwitchRecoveryMe
 		}
 		return closeErr
 	}
-	return writeJSONAtomic(path, status)
+	return nil
 }
 
-func logAccountSwitchStatusRecovery(dataDir string, err error) {
+func logAccountSwitchStatusRecovery(dataDir string, archiveErr, writeErr error) {
 	message := "account switch status corrupt or unreadable; recovery metadata saved"
-	if err != nil {
-		message = "account switch status corrupt or unreadable; quarantine or status write failed"
+	switch {
+	case writeErr != nil:
+		message = "account switch status corrupt or unreadable; status write failed, deadline retained in memory"
+	case archiveErr != nil:
+		message = "account switch status corrupt or unreadable; status repaired, recovery metadata write failed"
 	}
 	logger, logErr := newSafeLogger(filepath.Join(dataDir, "logs", "account-switch.log"))
 	if logErr != nil {

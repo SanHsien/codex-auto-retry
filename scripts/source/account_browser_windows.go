@@ -5,8 +5,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -26,6 +28,11 @@ func launchAccountBrowserProcess(ctx context.Context, cmd *exec.Cmd, authURL str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	defer input.Close()
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return err
@@ -36,59 +43,80 @@ func launchAccountBrowserProcess(ctx context.Context, cmd *exec.Cmd, authURL str
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		return err
 	}
-	input, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
 	if err := cmd.Start(); err != nil {
-		_ = input.Close()
 		return err
 	}
 	// The helper cannot see the URL until it is in the kill-on-close job.
-	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
 	if err == nil {
 		err = windows.AssignProcessToJobObject(job, process)
-		_ = windows.CloseHandle(process)
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		// Even if assigning or killing the helper fails, it has no URL.
-		_ = input.Close()
-		go func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}()
+		if process != 0 {
+			_ = windows.CloseHandle(process)
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Process.Release()
 		return err
 	}
+	waitLimit := accountBrowserLaunchTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		waitLimit = time.Until(deadline)
+	}
 	done := make(chan error, 1)
+	go func() { done <- waitAccountBrowserProcess(cmd, process, waitLimit) }()
+	written := make(chan error, 1)
 	go func() {
-		writeErr := json.NewEncoder(input).Encode(authURL)
+		err := json.NewEncoder(input).Encode(authURL)
 		_ = input.Close()
-		waitErr := cmd.Wait()
-		if writeErr != nil {
-			done <- writeErr
-			return
-		}
-		done <- waitErr
+		written <- err
 	}()
-	select {
-	case <-ctx.Done():
-		// Returning closes the job immediately. Reaping the process is
-		// asynchronous, so failed termination cannot hold dispatch.
-		return ctx.Err()
-	case err := <-done:
-		if ctx.Err() != nil {
+	for written != nil || done != nil {
+		select {
+		case <-ctx.Done():
 			return ctx.Err()
+		case err := <-written:
+			if err != nil {
+				return err
+			}
+			written = nil
+		case err := <-done:
+			if err != nil {
+				return err
+			}
+			done = nil
 		}
-		// Shell may have started a browser directly in the job. Preserve
-		// that browser when the helper has finished its handoff.
-		limits.BasicLimitInformation.LimitFlags = 0
-		if _, clearErr := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); clearErr != nil {
-			return clearErr
-		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// A successful handoff can leave a browser or launcher running in the job.
+	limits.BasicLimitInformation.LimitFlags = 0
+	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	return err
+}
+
+func waitAccountBrowserProcess(cmd *exec.Cmd, process windows.Handle, limit time.Duration) error {
+	defer windows.CloseHandle(process)
+	defer cmd.Process.Release()
+	// Keep the native wait finite even if a caller supplies a very long deadline.
+	millis := min(int64(windows.INFINITE)-1, max(0, limit.Milliseconds()))
+	wait, err := windows.WaitForSingleObject(process, uint32(millis))
+	if err != nil {
+		return err
+	}
+	switch wait {
+	case windows.WAIT_OBJECT_0:
+		// The helper has exited, so Wait can collect its exit status.
+		return cmd.Wait()
+	case uint32(windows.WAIT_TIMEOUT):
+		return context.DeadlineExceeded
+	default:
+		return fmt.Errorf("unexpected browser helper wait result: %d", wait)
 	}
 }
 

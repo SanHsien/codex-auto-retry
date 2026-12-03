@@ -20,7 +20,7 @@ import (
 )
 
 func TestRound7CorruptSwitchDeadline(t *testing.T) {
-	for _, source := range []string{"updated_at", "mtime", "expired mtime"} {
+	for _, source := range []string{"pending", "expired"} {
 		t.Run(source, func(t *testing.T) {
 			t.Parallel()
 			m := newManagementService(t.TempDir())
@@ -54,24 +54,16 @@ func TestRound7CorruptSwitchDeadline(t *testing.T) {
 				t.Fatal("mock switch holder did not signal readiness")
 			}
 
-			deadline := time.Now().UTC().Add(12 * time.Second)
-			if source == "expired mtime" {
+			deadline := time.Now().UTC().Add(2 * time.Second)
+			if source == "expired" {
 				deadline = time.Now().UTC().Add(-time.Second)
 			}
-			attempt := deadline.Add(-accountSwitchRPCTimeout)
-			corrupt := `{"outcome":"unknown",`
-			if source == "updated_at" {
-				corrupt += fmt.Sprintf(`"updated_at":%q,`, attempt.Format(time.RFC3339Nano))
-			}
+			corrupt := fmt.Sprintf(`{"outcome":"unknown","deadline":%q,`, deadline.Format(time.RFC3339Nano))
 			path := m.accountSwitchStatusPath()
 			if err := os.WriteFile(path, []byte(corrupt), 0600); err != nil {
 				t.Fatal(err)
 			}
-			mtime := attempt
-			if source == "updated_at" {
-				// Give the fallback a different deadline to check precedence.
-				mtime = time.Now().UTC()
-			}
+			mtime := time.Now().Add(-time.Hour)
 			if err := os.Chtimes(path, mtime, mtime); err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +72,7 @@ func TestRound7CorruptSwitchDeadline(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = holder.Wait()
-			if source != "expired mtime" {
+			if source == "pending" {
 				if _, err := queueControlCommand(m.commandDir, commandRescanInterrupted, "", time.Now()); err == nil {
 					t.Fatal("queue accepted a command before the recovered deadline")
 				}
