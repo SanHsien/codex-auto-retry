@@ -80,16 +80,11 @@ func terminateBackendJob(ctx context.Context, job windows.Handle) error {
 	}
 	// Job handles are not signaled for explicit termination. Check accounting
 	// before deleting the record so a retry cannot start over a live listener.
-	var accounting struct {
-		UserTime, KernelTime, PeriodUserTime, PeriodKernelTime           int64
-		PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses uint32
-	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
-			uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil)
-		if err != nil || accounting.ActiveProcesses == 0 {
+		active, err := backendJobActiveProcesses(job)
+		if err != nil || active == 0 {
 			return err
 		}
 		select {
@@ -98,6 +93,16 @@ func terminateBackendJob(ctx context.Context, job windows.Handle) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func backendJobActiveProcesses(job windows.Handle) (uint32, error) {
+	var accounting struct {
+		UserTime, KernelTime, PeriodUserTime, PeriodKernelTime           int64
+		PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses uint32
+	}
+	err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil)
+	return accounting.ActiveProcesses, err
 }
 
 func processHandleRunning(handle windows.Handle) (bool, error) {

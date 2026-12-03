@@ -333,7 +333,7 @@ func TestDisabledSharedBackendCleanupBacksOffAfterFailure(t *testing.T) {
 	tickAt(189*time.Second, 6)
 }
 
-func TestIncompleteSharedBackendCleanupStopsAtRetryLimit(t *testing.T) {
+func TestIncompleteSharedBackendCleanupRetriesAfterFastAttempts(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -360,7 +360,11 @@ func TestIncompleteSharedBackendCleanupStopsAtRetryLimit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !strings.Contains(string(status), `"last_error": "`+wantCode+`"`) {
+				if wantCode == "" {
+					if strings.Contains(string(status), tc.code) {
+						t.Errorf("status at +%v still includes cleanup reason %q", offset, tc.code)
+					}
+				} else if !strings.Contains(string(status), `"last_error": "`+wantCode+`"`) {
 					t.Errorf("status at +%v did not retain last_error %q", offset, wantCode)
 				}
 			}
@@ -368,8 +372,10 @@ func TestIncompleteSharedBackendCleanupStopsAtRetryLimit(t *testing.T) {
 			tickAt(time.Second, 1, tc.code)
 			tickAt(2*time.Minute, 2, tc.code)
 			tickAt(3*time.Minute+time.Second, 2, tc.code)
-			tickAt(5*time.Minute, 3, tc.code+"_retry_limit")
-			tickAt(time.Hour, 3, tc.code+"_retry_limit")
+			tickAt(5*time.Minute, 3, tc.code)
+			runner.cleanupErr = nil
+			tickAt(14*time.Minute, 3, tc.code)
+			tickAt(16*time.Minute, 4, "")
 		})
 	}
 }

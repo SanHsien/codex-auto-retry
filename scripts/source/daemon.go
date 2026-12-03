@@ -283,7 +283,8 @@ const sharedCleanupTimeout = 20 * time.Second
 
 // Keep a failed cleanup from running again on every scan.
 const sharedCleanupRetryDelay = 60 * time.Second
-const sharedCleanupMaxAttempts = 3
+const sharedCleanupFastAttempts = 3
+const sharedCleanupLongRetryDelay = 10 * time.Minute
 
 const sharedCleanupPollInterval = 100 * time.Millisecond
 
@@ -293,7 +294,7 @@ func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context, now time.Tim
 		return
 	}
 	d.mu.Lock()
-	waiting := now.Before(d.sharedCleanupRetryAt) || d.sharedCleanupAttempts >= sharedCleanupMaxAttempts
+	waiting := now.Before(d.sharedCleanupRetryAt)
 	d.mu.Unlock()
 	if waiting {
 		return
@@ -308,6 +309,7 @@ func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context, now time.Tim
 	}
 	d.mu.Lock()
 	if err == nil {
+		d.sharedCleanupRetryAt = time.Time{}
 		d.sharedCleanupAttempts = 0
 		d.sharedCleanupReason = ""
 	}
@@ -317,16 +319,15 @@ func (d *daemon) reconcileSharedBackendCleanup(ctx context.Context, now time.Tim
 	}
 	reason := controllerFailureReason(DispatchResult{}, err)
 	delay := sharedCleanupRetryDelay
-	if errors.Is(err, errSharedServerCleanupIncomplete) {
+	if errors.Is(err, errSharedServerCleanupIncomplete) && d.sharedCleanupAttempts < sharedCleanupFastAttempts {
 		d.sharedCleanupAttempts++
 		delay *= time.Duration(d.sharedCleanupAttempts)
-		if d.sharedCleanupAttempts == sharedCleanupMaxAttempts {
-			reason += "_retry_limit"
-		}
-		d.sharedCleanupReason = reason
 	}
+	if d.sharedCleanupAttempts >= sharedCleanupFastAttempts {
+		delay = sharedCleanupLongRetryDelay
+	}
+	d.sharedCleanupReason = reason
 	d.sharedCleanupRetryAt = now.Add(time.Since(started) + delay)
-	d.lastError = reason
 	d.mu.Unlock()
 	if d.logger != nil {
 		d.logger.Printf("shared app-server deferred cleanup failed category=%s", reason)
@@ -1162,6 +1163,8 @@ func (d *daemon) writeStatusLocked(running bool, rootCount int) error {
 	lastError := d.lastError
 	if lastError == "" {
 		lastError = d.sharedCleanupReason
+	} else if d.sharedCleanupReason != "" && lastError != d.sharedCleanupReason {
+		lastError += "\n" + d.sharedCleanupReason
 	}
 	status := StatusSnapshot{
 		BuildSourceHash:                     buildSourceHash,

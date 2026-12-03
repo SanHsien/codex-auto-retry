@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,10 +20,46 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"golang.org/x/sys/windows"
 )
 
 func runSharedOwnershipChild() {
+	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER") == "1" {
+		if gate := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE"); gate != "" {
+			for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				if _, err := os.Stat(gate); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					os.Exit(1)
+				}
+			}
+		}
+		endpoint := os.Args[len(os.Args)-1]
+		upgrader := websocket.Upgrader{}
+		err := http.ListenAndServe(strings.TrimPrefix(endpoint, "ws://"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				var call struct {
+					ID json.RawMessage
+				}
+				if conn.ReadJSON(&call) != nil {
+					return
+				}
+				if len(call.ID) != 0 && conn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": map[string]any{}}) != nil {
+					return
+				}
+			}
+		}))
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	if path := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_JOB_PID_PATH"); path != "" {
 		if path == "child" {
 			time.Sleep(20 * time.Second)
@@ -552,5 +589,134 @@ func TestStopOwnedRescansVerifiedTree(t *testing.T) {
 				t.Fatalf("grandchild survived %d snapshot passes: %d, %v", passes, status, err)
 			}
 		})
+	}
+}
+
+func isolatedStartupManager(t *testing.T) *sharedServerManager {
+	t.Helper()
+	root := t.TempDir()
+	for _, key := range []string{"USERPROFILE", "CODEX_HOME", "LOCALAPPDATA", "APPDATA", "CODEX_ELECTRON_BUNDLED_PLUGINS_RESOURCES_PATH"} {
+		t.Setenv(key, filepath.Join(root, key))
+	}
+	listener := newTestLoopbackListener(t)
+	config := defaultConfig()
+	config.SharedAppServerPort = listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manager := newSharedServerManager(config, root, nil)
+	manager.desktopRunning = func() bool { return false }
+	t.Cleanup(func() {
+		if err := manager.StopOwned(context.Background()); err != nil && !errors.Is(err, errSharedServerOwnershipUnknown) {
+			t.Error(err)
+		}
+	})
+	return manager
+}
+
+func TestEnsureReplacesStaleRecordOnFreePort(t *testing.T) {
+	for _, name := range []string{"reused PID", "changed hash", "removed executable", "changed hash with empty job"} {
+		t.Run(name, func(t *testing.T) {
+			manager := isolatedStartupManager(t)
+			ctx, child := sharedOwnershipChild(t, manager.Endpoint())
+			var stale sharedServerState
+			if name != "changed hash with empty job" {
+				stale = ownedStateFixture(t, manager, child.Executable, child.PID)
+			}
+			switch name {
+			case "reused PID":
+				stale.StartedAt = child.StartedAt.Add(-time.Minute)
+			case "changed hash":
+				stale.ExecutableHash = strings.Repeat("0", 64)
+			case "removed executable":
+				stale.Executable = filepath.Join(manager.dataDir, "removed.exe")
+			case "changed hash with empty job":
+				t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+				if err := manager.start(child.Executable); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				stale, err = manager.readState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				record := sharedServerCleanupRecords.byPath[manager.cleanupRecordKey()]
+				if err := terminateBackendJob(ctx, record.job); err != nil {
+					t.Fatal(err)
+				}
+				stale.ExecutableHash = strings.Repeat("0", 64)
+			}
+			if err := writeJSONAtomic(manager.statePath(), stale); err != nil {
+				t.Fatal(err)
+			}
+			replacement := filepath.Join(os.Getenv("LOCALAPPDATA"), "OpenAI", "Codex", "bin", "codex.exe")
+			if err := os.MkdirAll(filepath.Dir(replacement), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			image, err := os.ReadFile(child.Executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(replacement, image, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+			t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER", "1")
+			if err := manager.Ensure(ctx); err != nil {
+				t.Fatalf("stale record blocked startup: %v", err)
+			}
+			state, err := manager.readState()
+			if err != nil || state.PID == child.PID || state.Executable != replacement {
+				t.Fatalf("replacement record = %+v, err = %v", state, err)
+			}
+			if !processIsRunning(child.PID) {
+				t.Fatal("startup stopped the unrelated process")
+			}
+		})
+	}
+}
+
+func TestEnsureKeepsSlowBackendWithoutReplacement(t *testing.T) {
+	manager := isolatedStartupManager(t)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(manager.dataDir, "listen")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE", gate)
+	if err := manager.start(executable); err != nil {
+		t.Fatal(err)
+	}
+	original, err := manager.readState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSharedServerPort(manager.config.SharedAppServerPort); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findCodexExecutable(); err == nil {
+		t.Fatal("fixture unexpectedly has a replacement executable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	gateResult := make(chan error, 1)
+	timer := time.AfterFunc(750*time.Millisecond, func() {
+		gateResult <- os.WriteFile(gate, nil, 0o600)
+	})
+	defer func() {
+		if !timer.Stop() {
+			if err := <-gateResult; err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	if err := manager.Ensure(ctx); err != nil {
+		t.Fatalf("slow backend never became ready: %v (original alive: %v)", err, processIsRunning(original.PID))
+	}
+	state, err := manager.readState()
+	if err != nil || state.PID != original.PID || !processIsRunning(original.PID) {
+		t.Fatalf("original backend was lost: original PID=%d, record PID=%d, err=%v", original.PID, state.PID, err)
 	}
 }

@@ -472,6 +472,10 @@ func (m *sharedServerManager) readCleanupState() (sharedServerState, error) {
 }
 
 func (m *sharedServerManager) StopOwned(ctx context.Context) error {
+	return m.stopOwned(ctx, false)
+}
+
+func (m *sharedServerManager) stopOwned(ctx context.Context, replacing bool) error {
 	sharedServerCleanupRecords.Lock()
 	defer sharedServerCleanupRecords.Unlock()
 	state, err := m.readCleanupState()
@@ -481,12 +485,23 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !m.sharedServerStateOwnedForCleanup(state) {
-		return nil
-	}
 	key := m.cleanupRecordKey()
 	record := sharedServerCleanupRecords.byPath[key]
-	if record.pid != state.PID || !record.startedAt.Equal(state.StartedAt) {
+	owned := m.sharedServerStateOwnedForCleanup(state)
+	if replacing && sharedServerHasOwnerMarker(state) && sharedServerRecordIsStale(state) &&
+		record.noPendingJob() {
+		// Discard the record only when its endpoint is free. A re-used PID
+		// or changed executable hash provides no authority to stop a process.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := checkSharedServerPort(endpointPort(state.Endpoint)); err != nil {
+			return err
+		}
+		record.complete = true
+	} else if !owned {
+		return nil
+	} else if record.pid != state.PID || !record.startedAt.Equal(state.StartedAt) {
 		record = sharedServerCleanupRecord{pid: state.PID, startedAt: state.StartedAt}
 	}
 	if !record.complete {
@@ -527,6 +542,41 @@ func (m *sharedServerManager) StopOwned(ctx context.Context) error {
 	}
 	delete(sharedServerCleanupRecords.byPath, key)
 	return nil
+}
+
+func (r sharedServerCleanupRecord) noPendingJob() bool {
+	if r.job == 0 || r.complete {
+		return true
+	}
+	active, err := backendJobActiveProcesses(r.job)
+	return err == nil && active == 0
+}
+
+// A failed ownership query alone is inconclusive. Discard a record only
+// with positive evidence of an outdated hash or a different process.
+func sharedServerRecordIsStale(state sharedServerState) bool {
+	if hash := cachedExecutableHash(state.Executable); hash != "" && hash != state.ExecutableHash {
+		return true
+	}
+	for _, proc := range ownershipRequiredProcs {
+		if proc.Find() != nil {
+			return false
+		}
+	}
+	handle, err := openSharedServerProcess(state.PID, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(handle)
+	if created, err := processCreatedAt(handle); err == nil && !state.StartedAt.IsZero() &&
+		!processCreationTimeMatches(state.StartedAt, time.Unix(0, created)) {
+		return true
+	}
+	if image := processImagePath(handle); image != "" && !strings.EqualFold(filepath.Clean(image), filepath.Clean(state.Executable)) {
+		return true
+	}
+	commandLine := processCommandLine(handle)
+	return commandLine != "" && !sharedServerCommandMatches(commandLine, state.Endpoint)
 }
 
 func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windows.Handle, state sharedServerState) error {
