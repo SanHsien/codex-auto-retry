@@ -63,8 +63,8 @@ func TestRound11ValidStatusClearsDamageHistory(t *testing.T) {
 				}
 			}
 			history := &accountSwitchDeadlineHistory{}
-			history.remember("A", now)
-			history.remember("B", now)
+			history.remember(accountSwitchDamageKey{sha256: "A"}, now)
+			history.remember(accountSwitchDamageKey{sha256: "B"}, now)
 			accountSwitchMemoryDeadlines.Store(path, history)
 			t.Cleanup(func() { accountSwitchMemoryDeadlines.Delete(path) })
 

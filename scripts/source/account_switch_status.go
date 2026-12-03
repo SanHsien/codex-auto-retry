@@ -69,7 +69,10 @@ func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRec
 		return accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusUnreadable}, metadata, err
 	}
 	defer file.Close()
-	info, _ := file.Stat()
+	info, err := file.Stat()
+	if err != nil {
+		return accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusUnreadable}, metadata, err
+	}
 	data, err := io.ReadAll(file)
 	if err != nil {
 		return accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusUnreadable}, metadata, err
@@ -107,12 +110,12 @@ func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRec
 }
 
 func corruptAccountSwitchStatus(data []byte, info os.FileInfo, err error) (accountSwitchStatus, accountSwitchRecoveryMetadata, error) {
-	var metadata accountSwitchRecoveryMetadata
-	if info != nil {
-		size, modifiedAt := info.Size(), info.ModTime().UTC()
-		metadata.Size, metadata.ModifiedAt = &size, &modifiedAt
+	size, modifiedAt := info.Size(), info.ModTime().UTC()
+	metadata := accountSwitchRecoveryMetadata{
+		Size:       &size,
+		ModifiedAt: &modifiedAt,
+		SHA256:     fmt.Sprintf("%x", sha256.Sum256(data)),
 	}
-	metadata.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
 	status := accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusCorrupt}
 	readAccountSwitchTimestamps(data, &status)
 	return status, metadata, err
@@ -203,18 +206,18 @@ func (status accountSwitchStatus) outcomeLabel(language string) string {
 	case "login_timed_out":
 		return text(language, "等待登入逾時，請在 Codex 確認結果", "Timed out waiting for sign-in; check the result in Codex")
 	case "unknown":
-		return text(language, "???????Codex ????????", "Switch outcome unknown; Codex may still be waiting for sign-in")
+		return text(language, "切換結果未知，Codex 可能仍在等待登入", "Switch outcome unknown; Codex may still be waiting for sign-in")
 	case "switched":
-		return text(language, "??? Codex ??????", "Codex account or workspace switched")
+		return text(language, "已切換 Codex 帳號／工作區", "Codex account or workspace switched")
 	case "login_required":
-		return text(language, "??????????? Codex ????", "Sign-in handed to browser; check the result in Codex")
+		return text(language, "已交由瀏覽器登入，請在 Codex 確認結果", "Sign-in handed to browser; check the result in Codex")
 	case "login_cancelled":
-		return text(language, "???????? Codex ????", "Sign-in cancelled; check the result in Codex")
+		return text(language, "已取消登入，請在 Codex 確認結果", "Sign-in cancelled; check the result in Codex")
 	case "not_sent":
-		return text(language, "???????", "Switch request was not sent")
+		return text(language, "切換請求未送出", "Switch request was not sent")
 	case "unavailable":
-		return text(language, "??????????", "Last switch outcome unavailable")
+		return text(language, "無法讀取上次切換結果", "Last switch outcome unavailable")
 	default:
-		return text(language, "?????", "No switch recorded")
+		return text(language, "尚無切換紀錄", "No switch recorded")
 	}
 }

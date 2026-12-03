@@ -97,7 +97,7 @@ func queueControlCommand(directory string, action ControlCommandAction, threadID
 	}
 	lock, err := acquireAccountRetryLock(filepath.Dir(directory), false)
 	if err != nil {
-		return ControlCommand{}, accountSwitchError("??????????????????", "Account switch in progress or queue lock unavailable; try again")
+		return ControlCommand{}, accountSwitchError("正在切換帳號或無法取得佇列鎖，請重試", "Account switch in progress or queue lock unavailable; try again")
 	}
 	defer lock.Close()
 	random := make([]byte, 8)

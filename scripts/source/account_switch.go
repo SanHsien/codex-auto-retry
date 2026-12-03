@@ -117,17 +117,17 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 		return fail("無法讀取設定，未切換", "Cannot read configuration; not switched")
 	}
 	if !before.SharedAppServerEnabled {
-		return fail("???????????", "Shared backend disabled; not switched")
+		return fail("共用後端未啟用，未切換", "Shared backend disabled; not switched")
 	}
 	endpoint, err := sharedAppServerEndpoint(before.SharedAppServerPort)
 	if err != nil {
-		return fail("?????????????", "Invalid shared backend port; not switched")
+		return fail("共用後端連接埠無效，未切換", "Invalid shared backend port; not switched")
 	}
 	listCtx, stopList := context.WithTimeout(ctx, accountListTimeout)
 	approvedBackend, err := m.accountHooks.owned(listCtx, before, false)
 	if err != nil {
 		stopList()
-		return fail("??????????????", "Cannot verify shared backend ownership; not switched")
+		return fail("無法驗證共用後端的歸屬，未切換", "Cannot verify shared backend ownership; not switched")
 	}
 	list, err := listAccountSessionsRPC(listCtx, endpoint, true, approvedBackend)
 	stopList()
@@ -181,7 +181,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 	defer cancel()
 	freshBackend, err := m.accountHooks.owned(callCtx, cfg, true)
 	if err != nil {
-		return fail("??????????????", "Cannot revalidate shared backend ownership; not switched")
+		return fail("無法重新驗證共用後端的歸屬，未切換", "Cannot revalidate shared backend ownership; not switched")
 	}
 	verify := func(conn net.Conn) error {
 		for _, verify := range []func(net.Conn) error{approvedBackend, freshBackend} {
@@ -196,7 +196,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 
 	retryLock, err := acquireAccountRetryLock(m.dataDir, true)
 	if err != nil {
-		return fail("?????????????", "Retry or command activity in progress; not switched")
+		return fail("重試或指令仍在執行，未切換", "Retry or command activity in progress; not switched")
 	}
 	defer retryLock.Close()
 	if err := m.accountRetriesIdle(); err != nil {
@@ -237,7 +237,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 			attempt.Outcome, attempt.Deadline = outcome, nil
 		}
 		if saveErr := writeAccountSwitchStatus(m.accountSwitchStatusPath(), attempt); saveErr != nil {
-			return fail("??????????? Codex ??", "Could not save switch outcome; check in Codex")
+			return fail("無法保存切換結果，請在 Codex 確認結果", "Could not save switch outcome; check in Codex")
 		}
 	}
 	if err != nil {
@@ -294,11 +294,11 @@ func checkApprovedAccountTarget(ctx context.Context, client *appServerRPCClient,
 			return requireIdleAccountBackend(ctx, client)
 		}
 	}
-	return accountSwitchError("?????????????", "Approved target changed; not switched")
+	return accountSwitchError("已核准的切換目標已變更，未切換", "Approved target changed; not switched")
 }
 
 func requireIdleAccountBackend(ctx context.Context, client *appServerRPCClient) error {
-	unverified := accountSwitchError("???? Codex ?????????????", "Cannot verify Codex has no active turns; not switched")
+	unverified := accountSwitchError("無法確認 Codex 沒有執行中的工作，未切換", "Cannot verify Codex has no active turns; not switched")
 	params := map[string]any{"limit": 100}
 	seen := map[string]bool{}
 	for {
@@ -316,7 +316,7 @@ func requireIdleAccountBackend(ctx context.Context, client *appServerRPCClient) 
 			}
 			switch thread.Thread.Status.Type {
 			case "active":
-				return accountSwitchError("Codex ??????????", "A Codex turn is active; not switched")
+				return accountSwitchError("Codex 有執行中的工作，未切換", "A Codex turn is active; not switched")
 			case "idle", "systemError", "notLoaded":
 			default:
 				return unverified

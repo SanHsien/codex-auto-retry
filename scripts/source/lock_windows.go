@@ -74,27 +74,33 @@ func acquireAccountRetryLock(dataDir string, exclusive bool) (*os.File, error) {
 	return file, nil
 }
 
+type accountSwitchDamageKey struct {
+	sha256     string
+	modifiedAt time.Time
+	size       int64
+}
+
 type accountSwitchMemoryDeadline struct {
-	sha256   string
+	key      accountSwitchDamageKey
 	deadline time.Time
 }
 
-// Keep eight distinct damaged contents in FIFO order until a valid status is seen.
+// Keep eight distinct damaged writes in FIFO order until a valid status is seen.
 type accountSwitchDeadlineHistory struct {
 	mu      sync.Mutex
 	entries [8]accountSwitchMemoryDeadline
 	next    int
 }
 
-func (h *accountSwitchDeadlineHistory) remember(hash string, deadline time.Time) (time.Time, bool) {
+func (h *accountSwitchDeadlineHistory) remember(key accountSwitchDamageKey, deadline time.Time) (time.Time, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, entry := range h.entries {
-		if entry.sha256 == hash {
+		if entry.key == key {
 			return entry.deadline, false
 		}
 	}
-	h.entries[h.next] = accountSwitchMemoryDeadline{sha256: hash, deadline: deadline}
+	h.entries[h.next] = accountSwitchMemoryDeadline{key: key, deadline: deadline}
 	h.next = (h.next + 1) % len(h.entries)
 	return deadline, true
 }
@@ -129,7 +135,8 @@ func checkAccountDispatchDeadline(dataDir string) error {
 			if !ok {
 				cached, _ = accountSwitchMemoryDeadlines.LoadOrStore(path, &accountSwitchDeadlineHistory{})
 			}
-			deadline, firstSeen := cached.(*accountSwitchDeadlineHistory).remember(metadata.SHA256, *status.Deadline)
+			key := accountSwitchDamageKey{sha256: metadata.SHA256, modifiedAt: *metadata.ModifiedAt, size: *metadata.Size}
+			deadline, firstSeen := cached.(*accountSwitchDeadlineHistory).remember(key, *status.Deadline)
 			status.Deadline = &deadline
 			if firstSeen {
 				var archiveErr error

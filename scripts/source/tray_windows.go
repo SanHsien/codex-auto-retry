@@ -521,7 +521,7 @@ func (a *trayApp) showMenu() {
 	entries, state := a.accounts.menu()
 	accountMenu, _, _ := procCreatePopupMenu.Call()
 	if accountMenu != 0 {
-		appendTrayMenu(accountMenu, mfString, menuLastAccountSwitch, L("??????", "Last switch outcome"))
+		appendTrayMenu(accountMenu, mfString, menuLastAccountSwitch, L("上次切換結果", "Last switch outcome"))
 		if state != "ready" {
 			appendTrayMenu(accountMenu, mfGrayed, 0, state)
 		}
@@ -587,7 +587,7 @@ func (a *trayApp) handleCommand(command uint16) {
 		if status.UpdatedAt != nil {
 			message += " (" + status.UpdatedAt.Local().Format(time.DateTime) + ")"
 		}
-		a.notify(text(language, "??????", "Last switch outcome"), message)
+		a.notify(text(language, "上次切換結果", "Last switch outcome"), message)
 	case menuExit:
 		a.cancel()
 		procPostMessage.Call(a.hwnd, wmClose, 0, 0)

@@ -77,14 +77,19 @@ func TestRound10UnreadableStatusBlocksUntilReadable(t *testing.T) {
 	})
 }
 
-func TestRound10ReappearingCorruptionRetainsDeadline(t *testing.T) {
+func TestRound10RewrittenCorruptionGetsFreshDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		path := accountSwitchStatusPath(dir)
 		t.Cleanup(func() { accountSwitchMemoryDeadlines.Delete(path) })
+		modifiedAt := time.Now()
 		writeStatus := func(contents string) {
 			t.Helper()
 			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			modifiedAt = modifiedAt.Add(time.Second)
+			if err := os.Chtimes(path, modifiedAt, modifiedAt); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -111,8 +116,8 @@ func TestRound10ReappearingCorruptionRetainsDeadline(t *testing.T) {
 			t.Fatalf("damaged B did not get a new block: %v", err)
 		}
 		writeStatus("damaged A")
-		if err := checkAccountDispatchDeadline(dir); err != nil {
-			t.Fatalf("damaged A got a new block after B: %v", err)
+		if err := checkAccountDispatchDeadline(dir); !errors.Is(err, errAccountRetryLockBusy) {
+			t.Fatalf("rewritten A reused its expired block after B: %v", err)
 		}
 		writeStatus("damaged B")
 		if err := checkAccountDispatchDeadline(dir); !errors.Is(err, errAccountRetryLockBusy) {

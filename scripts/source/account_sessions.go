@@ -394,7 +394,7 @@ func flattenAccountWorkspaceChoices(result AccountSessionListResult) []accountWo
 		for _, ws := range s.Workspaces {
 			identifier := accountIDSuffix(ws.AccountID)
 			if identifier == "" || suffixes[identifier] > 1 {
-				identifier = fmt.Sprintf("??? / Workspace %d", len(choices)+1)
+				identifier = fmt.Sprintf("工作區 / Workspace %d", len(choices)+1)
 			}
 			choices = append(choices, accountWorkspaceChoice{
 				Identifier:  identifier,
@@ -429,7 +429,7 @@ func accountIdentity(choice accountWorkspaceChoice) string {
 			return v
 		}
 	}
-	return "??? / Unnamed"
+	return "未命名 / Unnamed"
 }
 func accountTargetLabel(choice accountWorkspaceChoice) string {
 	id := choice.Identifier
@@ -438,7 +438,7 @@ func accountTargetLabel(choice accountWorkspaceChoice) string {
 	}
 	name := safeAccountLabel(choice.Name)
 	if name == "" {
-		name = "??? / Unnamed"
+		name = "未命名 / Unnamed"
 	}
 	return fmt.Sprintf("帳號 / Account: \"%s\"\n工作區 / Workspace: \"%s\"\n類型 / Type: %s\nID: %s", accountIdentity(choice), name, accountTrustedKind(choice.Kind), id)
 }
@@ -548,7 +548,7 @@ func derefString(value *string) string {
 
 // Official CancelLoginAccountParams uses camelCase loginId; status is canceled
 // or notFound. Never include server errors, IDs or URLs in the returned error.
-var errAccountLoginCancelled = accountSwitchError("???????? Codex ??", "Login cancelled; check in Codex")
+var errAccountLoginCancelled = accountSwitchError("已取消登入，請在 Codex 確認結果", "Login cancelled; check in Codex")
 
 func cancelAbandonedAccountLogin(ctx context.Context, client *appServerRPCClient, loginID string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, accountLoginCancelTimeout)

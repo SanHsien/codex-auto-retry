@@ -426,8 +426,8 @@ func newManagementMCPServer(service *managementService, serviceCtx context.Conte
 	mcp.AddTool(server, &mcp.Tool{
 		Meta:        accountToolMeta(),
 		Name:        "get_account_switch_status",
-		Title:       "???????? / Last account switch outcome",
-		Description: "????????????? / Read the latest account switch record.",
+		Title:       "上次帳號切換結果 / Last account switch outcome",
+		Description: "讀取最新的帳號切換紀錄 / Read the latest account switch record.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false)},
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, accountSwitchStatus, error) {
 		return nil, service.readAccountSwitchStatus(), nil
