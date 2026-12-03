@@ -160,9 +160,6 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 			_ = windows.CloseHandle(child.handle)
 		}
 	}()
-	if err := requireRunningTreeRoot(root); err != nil {
-		return err
-	}
 	const maxPasses = 8
 	for pass := 0; pass < maxPasses; pass++ {
 		if err := ctx.Err(); err != nil {
@@ -219,17 +216,6 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 		}
 	}
 	return terminateProcessHandle(ctx, root)
-}
-
-func requireRunningTreeRoot(handle windows.Handle) error {
-	running, err := processHandleRunning(handle)
-	if err != nil {
-		return err
-	}
-	if !running {
-		return errors.New("backend tree root has exited")
-	}
-	return nil
 }
 
 var snapshotVerifiedTreeChildren = snapshotProcessChildren

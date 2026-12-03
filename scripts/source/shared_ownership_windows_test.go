@@ -426,6 +426,15 @@ func TestStopOwnedJobKillsGrandchildAfterRootExits(t *testing.T) {
 }
 
 func TestStopOwnedWhenAdoptedRootExitsDuringEmptyScan(t *testing.T) {
+	testStopOwnedWhenAdoptedRootExits(t, false)
+}
+
+func TestStopOwnedWhenAdoptedRootExitsBeforeFirstSnapshot(t *testing.T) {
+	testStopOwnedWhenAdoptedRootExits(t, true)
+}
+
+func testStopOwnedWhenAdoptedRootExits(t *testing.T, beforeSnapshot bool) {
+	t.Helper()
 	manager := isolatedStartupManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -454,6 +463,24 @@ func TestStopOwnedWhenAdoptedRootExitsDuringEmptyScan(t *testing.T) {
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
+	exitRoot := func() {
+		t.Helper()
+		if err := input.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := child.Wait(); err != nil {
+			t.Fatalf("test backend failed to exit on stdin EOF: %v", err)
+		}
+	}
+	if beforeSnapshot {
+		terminate := stopOwnedTerminate
+		t.Cleanup(func() { stopOwnedTerminate = terminate })
+		stopOwnedTerminate = func(ctx context.Context, root windows.Handle) error {
+			// StopOwned passes the verified handle before taking any snapshot.
+			exitRoot()
+			return terminate(ctx, root)
+		}
+	}
 	snapshot := snapshotVerifiedTreeChildren
 	t.Cleanup(func() { snapshotVerifiedTreeChildren = snapshot })
 	scanned := false
@@ -466,11 +493,8 @@ func TestStopOwnedWhenAdoptedRootExitsDuringEmptyScan(t *testing.T) {
 		if len(children[uint32(state.PID)]) != 0 {
 			t.Fatal("test backend unexpectedly has descendants")
 		}
-		if err := input.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := child.Wait(); err != nil {
-			t.Fatalf("test backend failed to exit on stdin EOF: %v", err)
+		if !beforeSnapshot {
+			exitRoot()
 		}
 		return children, nil
 	}
