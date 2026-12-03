@@ -79,14 +79,12 @@ type accountSwitchMemoryDeadline struct {
 	deadline time.Time
 }
 
-// Keep deadlines for the last eight distinct damaged contents, including expired ones.
+// Keep eight distinct damaged contents in FIFO order until a valid status is seen.
 type accountSwitchDeadlineHistory struct {
 	mu      sync.Mutex
 	entries [8]accountSwitchMemoryDeadline
 	next    int
 }
-
-var accountSwitchMemoryDeadlines sync.Map // status path -> *accountSwitchDeadlineHistory
 
 func (h *accountSwitchDeadlineHistory) remember(hash string, deadline time.Time) (time.Time, bool) {
 	h.mu.Lock()
@@ -138,7 +136,7 @@ func checkAccountDispatchDeadline(dataDir string) error {
 				writeErr := lockErr
 				if lockErr == nil {
 					archiveErr = archiveAccountSwitchStatus(path, metadata)
-					writeErr = writeJSONAtomic(path, status)
+					writeErr = writeAccountSwitchStatus(path, status)
 				}
 				logAccountSwitchStatusRecovery(dataDir, archiveErr, writeErr)
 			}

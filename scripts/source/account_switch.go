@@ -214,7 +214,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 			}
 			now := time.Now().UTC()
 			pending := accountSwitchStatus{Outcome: "unknown", UpdatedAt: &now, Deadline: &deadline}
-			if err := writeJSONAtomic(m.accountSwitchStatusPath(), pending); err != nil {
+			if err := writeAccountSwitchStatus(m.accountSwitchStatusPath(), pending); err != nil {
 				return err
 			}
 			attempt = pending
@@ -236,7 +236,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 		if outcome != "unknown" {
 			attempt.Outcome, attempt.Deadline = outcome, nil
 		}
-		if saveErr := writeJSONAtomic(m.accountSwitchStatusPath(), attempt); saveErr != nil {
+		if saveErr := writeAccountSwitchStatus(m.accountSwitchStatusPath(), attempt); saveErr != nil {
 			return fail("??????????? Codex ??", "Could not save switch outcome; check in Codex")
 		}
 	}

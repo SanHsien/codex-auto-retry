@@ -9,8 +9,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+var accountSwitchMemoryDeadlines sync.Map // status path -> *accountSwitchDeadlineHistory
 
 type accountSwitchStatus struct {
 	Outcome   string     `json:"outcome"`
@@ -37,6 +40,14 @@ func (m *managementService) accountSwitchStatusPath() string {
 
 func accountSwitchStatusPath(dataDir string) string {
 	return filepath.Join(dataDir, "account-switch-status.json")
+}
+
+func writeAccountSwitchStatus(path string, status accountSwitchStatus) error {
+	if err := writeJSONAtomic(path, status); err != nil {
+		return err
+	}
+	accountSwitchMemoryDeadlines.Delete(path)
+	return nil
 }
 
 func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
@@ -75,6 +86,7 @@ func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRec
 	}
 	if status.Reason == accountSwitchStatusCorrupt && status.Outcome == "unknown" &&
 		status.Deadline != nil && !status.Deadline.IsZero() {
+		accountSwitchMemoryDeadlines.Delete(path)
 		return status, metadata, nil
 	}
 	if status.UpdatedAt != nil && !status.UpdatedAt.IsZero() {
@@ -84,8 +96,10 @@ func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRec
 				deadline := status.UpdatedAt.Add(accountSwitchRPCTimeout)
 				status.Deadline = &deadline
 			}
+			accountSwitchMemoryDeadlines.Delete(path)
 			return status, metadata, nil
 		case "switched", "login_required", "login_cancelled", "login_failed", "login_timed_out", "not_sent":
+			accountSwitchMemoryDeadlines.Delete(path)
 			return status, metadata, nil
 		}
 	}
