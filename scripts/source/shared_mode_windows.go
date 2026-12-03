@@ -472,10 +472,6 @@ func (m *sharedServerManager) readCleanupState() (sharedServerState, error) {
 }
 
 func (m *sharedServerManager) StopOwned(ctx context.Context) error {
-	return m.stopOwned(ctx, false)
-}
-
-func (m *sharedServerManager) stopOwned(ctx context.Context, replacing bool) error {
 	sharedServerCleanupRecords.Lock()
 	defer sharedServerCleanupRecords.Unlock()
 	state, err := m.readCleanupState()
@@ -487,49 +483,15 @@ func (m *sharedServerManager) stopOwned(ctx context.Context, replacing bool) err
 	}
 	key := m.cleanupRecordKey()
 	record := sharedServerCleanupRecords.byPath[key]
-	owned := m.sharedServerStateOwnedForCleanup(state)
-	if replacing && sharedServerHasOwnerMarker(state) && sharedServerRecordIsStale(state) &&
-		record.noPendingJob() {
-		// Discard the record only when its endpoint is free. A re-used PID
-		// or changed executable hash provides no authority to stop a process.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := checkSharedServerPort(endpointPort(state.Endpoint)); err != nil {
-			return err
-		}
-		record.complete = true
-	} else if !owned {
+	if !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
-	} else if record.pid != state.PID || !record.startedAt.Equal(state.StartedAt) {
+	}
+	if record.pid != state.PID || !record.startedAt.Equal(state.StartedAt) {
 		record = sharedServerCleanupRecord{pid: state.PID, startedAt: state.StartedAt}
 	}
 	if !record.complete {
-		if record.job != 0 {
-			if m.liveServerInUse(state) {
-				return errSharedServerMigrationDeferred
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
-			defer cancel()
-			if err := terminateBackendJob(terminateCtx, record.job); err != nil {
-				return fmt.Errorf("%w: terminate backend job: %w", errSharedServerCleanupIncomplete, err)
-			}
-		} else {
-			handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
-			// Without the job or a live verified root, a snapshot cannot
-			// establish descendant ownership from a stale parent PID.
-			if !processGoneError(err) {
-				if err != nil {
-					return fmt.Errorf("%w: %w", errSharedServerOwnershipUnknown, err)
-				}
-				defer windows.CloseHandle(handle)
-				if err := m.stopOwnedProcess(ctx, handle, state); err != nil {
-					return err
-				}
-			}
+		if err := m.terminateRecordedBackend(ctx, state, record); err != nil {
+			return err
 		}
 		record.complete = true
 		sharedServerCleanupRecords.byPath[key] = record
@@ -544,39 +506,32 @@ func (m *sharedServerManager) stopOwned(ctx context.Context, replacing bool) err
 	return nil
 }
 
-func (r sharedServerCleanupRecord) noPendingJob() bool {
-	if r.job == 0 || r.complete {
-		return true
-	}
-	active, err := backendJobActiveProcesses(r.job)
-	return err == nil && active == 0
-}
-
-// A failed ownership query alone is inconclusive. Discard a record only
-// with positive evidence of an outdated hash or a different process.
-func sharedServerRecordIsStale(state sharedServerState) bool {
-	if hash := cachedExecutableHash(state.Executable); hash != "" && hash != state.ExecutableHash {
-		return true
-	}
-	for _, proc := range ownershipRequiredProcs {
-		if proc.Find() != nil {
-			return false
+func (m *sharedServerManager) terminateRecordedBackend(ctx context.Context, state sharedServerState, record sharedServerCleanupRecord) error {
+	if record.job != 0 {
+		if m.liveServerInUse(state) {
+			return errSharedServerMigrationDeferred
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+		defer cancel()
+		if err := terminateBackendJob(terminateCtx, record.job); err != nil {
+			return fmt.Errorf("%w: terminate backend job: %w", errSharedServerCleanupIncomplete, err)
+		}
+		return nil
 	}
-	handle, err := openSharedServerProcess(state.PID, 0)
+	handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
+	// Without a job or a live verified root, a snapshot cannot establish
+	// descendant ownership from a stale parent PID.
+	if processGoneError(err) {
+		return nil
+	}
 	if err != nil {
-		return false
+		return fmt.Errorf("%w: %w", errSharedServerOwnershipUnknown, err)
 	}
 	defer windows.CloseHandle(handle)
-	if created, err := processCreatedAt(handle); err == nil && !state.StartedAt.IsZero() &&
-		!processCreationTimeMatches(state.StartedAt, time.Unix(0, created)) {
-		return true
-	}
-	if image := processImagePath(handle); image != "" && !strings.EqualFold(filepath.Clean(image), filepath.Clean(state.Executable)) {
-		return true
-	}
-	commandLine := processCommandLine(handle)
-	return commandLine != "" && !sharedServerCommandMatches(commandLine, state.Endpoint)
+	return m.stopOwnedProcess(ctx, handle, state)
 }
 
 func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windows.Handle, state sharedServerState) error {

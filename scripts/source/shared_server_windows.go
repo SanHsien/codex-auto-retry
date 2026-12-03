@@ -150,6 +150,8 @@ func (m *sharedServerManager) SupportsHome(value string) bool {
 func (m *sharedServerManager) Ensure(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	sharedServerCleanupRecords.Lock()
+	defer sharedServerCleanupRecords.Unlock()
 	m.refreshConfiguredPort()
 	_, desiredMCPConfigHash, err := loadCodexAppMCPOverride()
 	if err != nil {
@@ -157,101 +159,107 @@ func (m *sharedServerManager) Ensure(ctx context.Context) error {
 	}
 	// Prefer a verified backend even when the saved preference points to a
 	// different port. After a watchdog restart it may still be starting.
-	state, stateErr := m.readState()
-	ownedRecord := stateErr == nil && m.sharedServerStateOwnedForCleanup(state)
-	var executable string
-	if ownedRecord && m.ownsProcess(ctx, state) {
-		if err := m.updateConfiguredPort(endpointPort(state.Endpoint)); err != nil {
-			return err
-		}
-		if err := m.waitForSharedServer(ctx); err == nil {
-			if !m.ownsProcess(ctx, state) {
-				return errSharedServerOwnershipUnknown
+	previous, stateErr := m.readState()
+	verified := stateErr == nil && m.verifiedStartupBackend(ctx, previous)
+	port := m.config.SharedAppServerPort
+	if verified {
+		oldPort := endpointPort(previous.Endpoint)
+		if err := m.waitForSharedServer(ctx, previous); err == nil && m.verifiedStartupBackend(ctx, previous) {
+			if err := m.updateConfiguredPort(oldPort); err != nil {
+				return err
 			}
-			if err := m.adoptSharedServerState(&state); err != nil {
+			if err := m.adoptSharedServerState(&previous); err != nil {
 				return fmt.Errorf("adopt shared app-server state: %w", err)
 			}
-			if m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
+			if m.sharedServerNeedsMigration(previous, desiredMCPConfigHash) {
 				m.scheduleLaunchMigration()
 			}
 			return nil
-		} else if ctx.Err() != nil {
-			return ctx.Err()
 		}
-		if m.desktopIsRunning() {
-			return errSharedServerMigrationDeferred
-		}
-		// Keep the existing process if there is no executable to replace it.
-		executable, err = findCodexExecutable()
-		if err != nil {
-			return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
-		}
-		if err := m.StopOwned(ctx); err != nil {
-			return err
-		}
-	} else {
-		address := fmt.Sprintf("127.0.0.1:%d", m.config.SharedAppServerPort)
-		connection, dialErr := net.DialTimeout("tcp", address, 300*time.Millisecond)
-		if dialErr == nil {
-			_ = connection.Close()
-			if !m.allowAlternatePort || ownedRecord && state.Endpoint == m.endpoint && processIsRunning(state.PID) {
-				return errSharedServerPortConflict
+		verified = m.verifiedStartupBackend(ctx, previous)
+		if verified {
+			if m.desktopIsRunning() {
+				return errSharedServerMigrationDeferred
 			}
-			if err := m.selectAlternatePort(); err != nil {
-				return err
-			}
+			port = oldPort
 		}
 	}
-	if err := checkSharedServerPort(m.config.SharedAppServerPort); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := checkSharedServerPort(port); err != nil {
 		if !errors.Is(err, errSharedServerPortConflict) && !errors.Is(err, errSharedServerPortReserved) {
 			return err
 		}
 		if !m.allowAlternatePort {
 			return err
 		}
-		if selectErr := m.selectAlternatePort(); selectErr != nil {
+		alternate, selectErr := selectAvailableSharedServerPort(port)
+		if selectErr != nil {
 			return err
 		}
+		port = alternate
 	}
-	if executable == "" {
-		executable, err = findCodexExecutable()
-		if err != nil {
-			return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
-		}
+	executable, err := findCodexExecutable()
+	if err != nil {
+		return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.stopOwned(ctx, true); err != nil {
-		return err
-	}
-	if err := m.start(executable); err != nil {
+	state, job, err := m.launch(executable, fmt.Sprintf("ws://127.0.0.1:%d", port))
+	if err != nil {
 		return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
 	}
-	if err := m.waitForSharedServer(ctx); err != nil {
-		cleanupSharedServer(m)
-		return err
+	abort := func(err error) error {
+		return errors.Join(err, stopUnpublishedBackend(job))
 	}
-	state, stateErr = m.readState()
-	if stateErr != nil || !m.sharedServerStateOwnedByPlugin(state) || !m.ownsProcess(ctx, state) {
-		cleanupSharedServer(m)
-		return errSharedServerUnavailable
+	if err := m.waitForSharedServer(ctx, state); err != nil {
+		return abort(err)
 	}
-	if err := m.adoptSharedServerState(&state); err != nil {
-		cleanupSharedServer(m)
-		return fmt.Errorf("adopt shared app-server state: %w", err)
+	if !m.verifiedStartupBackend(ctx, state) {
+		return abort(errSharedServerUnavailable)
+	}
+	key := m.cleanupRecordKey()
+	oldRecord := sharedServerCleanupRecords.byPath[key]
+	oldPort := m.config.SharedAppServerPort
+	if err := m.updateConfiguredPort(port); err != nil {
+		return abort(err)
+	}
+	if err := m.publishBackend(state, job); err != nil {
+		return abort(errors.Join(err, m.updateConfiguredPort(oldPort)))
+	}
+	if port != oldPort && m.logger != nil {
+		m.logger.Printf("shared app-server selected alternate port=%d previous_port=%d", port, oldPort)
+	}
+	// Revalidate before retiring the original. Publishing first keeps the
+	// ready replacement available even when the old process can't be stopped.
+	if oldRecord.job != 0 {
+		defer windows.CloseHandle(oldRecord.job)
+	}
+	if verified && m.verifiedStartupBackend(ctx, previous) {
+		if oldRecord.pid != previous.PID || !oldRecord.startedAt.Equal(previous.StartedAt) {
+			oldRecord = sharedServerCleanupRecord{}
+		}
+		if err := m.terminateRecordedBackend(ctx, previous, oldRecord); err != nil && m.logger != nil {
+			m.logger.Printf("shared app-server original backend retained: %v", err)
+		}
 	}
 	return nil
 }
 
-func (m *sharedServerManager) waitForSharedServer(ctx context.Context) error {
+func (m *sharedServerManager) verifiedStartupBackend(ctx context.Context, state sharedServerState) bool {
+	return m.SupportsHome(state.CodexHome) && m.sharedServerStateOwnedForCleanup(state) && m.ownsProcess(ctx, state)
+}
+
+func (m *sharedServerManager) waitForSharedServer(ctx context.Context, state sharedServerState) error {
 	startupCtx, cancel := context.WithTimeout(ctx, sharedServerStartupTimeout)
 	defer cancel()
 	for startupCtx.Err() == nil {
 		probeCtx, cancelProbe := context.WithTimeout(startupCtx, 2*time.Second)
-		err := m.probe(probeCtx)
+		err := probeSharedServer(probeCtx, state.Endpoint)
 		cancelProbe()
-		if err == nil {
+		if err == nil && sharedServerOwnsListener(endpointPort(state.Endpoint), state.PID) {
 			return nil
 		}
 		select {
@@ -282,27 +290,6 @@ func (m *sharedServerManager) refreshConfiguredPort() {
 	}
 	m.config.SharedAppServerPort = stored.SharedAppServerPort
 	m.endpoint = fmt.Sprintf("ws://127.0.0.1:%d", stored.SharedAppServerPort)
-}
-
-func (m *sharedServerManager) selectAlternatePort() error {
-	if m == nil {
-		return errSharedServerUnavailable
-	}
-	port, err := selectAvailableSharedServerPort(m.config.SharedAppServerPort)
-	if err != nil {
-		return err
-	}
-	if port == m.config.SharedAppServerPort {
-		return nil
-	}
-	previousPort := m.config.SharedAppServerPort
-	if err := m.updateConfiguredPort(port); err != nil {
-		return err
-	}
-	if m.logger != nil {
-		m.logger.Printf("shared app-server selected alternate port=%d previous_port=%d", port, previousPort)
-	}
-	return nil
 }
 
 // selectAvailableSharedServerPort chooses a loopback port without touching the
@@ -559,7 +546,11 @@ func processCreationTimeMatches(startedAt, created time.Time) bool {
 }
 
 func (m *sharedServerManager) probe(ctx context.Context) error {
-	client, err := dialAppServerRPC(ctx, m.endpoint)
+	return probeSharedServer(ctx, m.endpoint)
+}
+
+func probeSharedServer(ctx context.Context, endpoint string) error {
+	client, err := dialAppServerRPC(ctx, endpoint)
 	if err != nil {
 		return err
 	}
@@ -589,23 +580,34 @@ func (m *sharedServerManager) start(executable string) error {
 	if _, err := os.Lstat(m.statePath()); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: previous shared-server record is still present or unreadable", errSharedServerCleanupIncomplete)
 	}
+	state, job, err := m.launch(executable, m.endpoint)
+	if err != nil {
+		return err
+	}
+	if err := m.publishBackend(state, job); err != nil {
+		return errors.Join(err, stopUnpublishedBackend(job))
+	}
+	return nil
+}
+
+func (m *sharedServerManager) launch(executable, endpoint string) (sharedServerState, windows.Handle, error) {
 	if info, err := os.Stat(executable); err != nil || info.IsDir() {
-		return errors.New("Codex executable is missing")
+		return sharedServerState{}, 0, errors.New("Codex executable is missing")
 	}
 	hash := executableHash(executable)
 	if hash == "" {
-		return errors.New("Codex executable hash could not be verified")
+		return sharedServerState{}, 0, errors.New("Codex executable hash could not be verified")
 	}
 	mcpOverride, mcpConfigHash, err := loadCodexAppMCPOverride()
 	if err != nil {
-		return fmt.Errorf("%w: %v", errSharedAppServerConfigInvalid, err)
+		return sharedServerState{}, 0, fmt.Errorf("%w: %v", errSharedAppServerConfigInvalid, err)
 	}
-	command := exec.Command(executable, sharedServerStartArguments(m.endpoint, mcpOverride)...)
+	command := exec.Command(executable, sharedServerStartArguments(endpoint, mcpOverride)...)
 	command.Env = replaceEnvironmentValue(os.Environ(), "CODEX_HOME", m.codexHome)
 	command.Stdin = nil
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
-		return err
+		return sharedServerState{}, 0, err
 	}
 	defer devNull.Close()
 	command.Stdout = devNull
@@ -613,31 +615,41 @@ func (m *sharedServerManager) start(executable string) error {
 	command.SysProcAttr = hiddenInheritedConsoleAttributes()
 	job, startedAt, err := startProcessInJob(command)
 	if err != nil {
-		return err
+		return sharedServerState{}, 0, err
 	}
 	pid := command.Process.Pid
 	state := sharedServerState{
-		PID: pid, Endpoint: m.endpoint, CodexHome: m.codexHome,
+		PID: pid, Endpoint: endpoint, CodexHome: m.codexHome,
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
 		ExecutableHash: hash, MCPConfigHash: mcpConfigHash,
 		StartedAt: startedAt, LaunchMode: sharedServerLaunchMode,
 	}
-	if err := writeJSONAtomic(m.statePath(), state); err != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), stopOwnedTerminateTimeout)
-		defer cancel()
-		stopErr := terminateBackendJob(ctx, job)
-		_ = windows.CloseHandle(job)
-		_ = command.Process.Release()
-		return errors.Join(err, stopErr)
-	}
-	sharedServerCleanupRecords.byPath[m.cleanupRecordKey()] = sharedServerCleanupRecord{
-		pid: pid, startedAt: startedAt, job: job,
-	}
 	if err := command.Process.Release(); err != nil {
+		return sharedServerState{}, 0, errors.Join(err, stopUnpublishedBackend(job))
+	}
+	return state, job, nil
+}
+
+func stopUnpublishedBackend(job windows.Handle) error {
+	defer windows.CloseHandle(job)
+	ctx, cancel := context.WithTimeout(context.Background(), stopOwnedTerminateTimeout)
+	defer cancel()
+	return terminateBackendJob(ctx, job)
+}
+
+// The caller holds sharedServerCleanupRecords while replacing a record.
+func (m *sharedServerManager) publishBackend(state sharedServerState, job windows.Handle) error {
+	if err := setBackendJobKillOnClose(job, false); err != nil {
 		return err
 	}
+	if err := writeJSONAtomic(m.statePath(), state); err != nil {
+		return err
+	}
+	sharedServerCleanupRecords.byPath[m.cleanupRecordKey()] = sharedServerCleanupRecord{
+		pid: state.PID, startedAt: state.StartedAt, job: job,
+	}
 	if m.logger != nil {
-		m.logger.Printf("shared app-server starting pid=%d port=%d", pid, m.config.SharedAppServerPort)
+		m.logger.Printf("shared app-server started pid=%d port=%d", state.PID, endpointPort(state.Endpoint))
 	}
 	return nil
 }

@@ -26,8 +26,13 @@ import (
 
 func runSharedOwnershipChild() {
 	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER") == "1" {
+		if launched := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_LAUNCHED"); launched != "" {
+			if err := os.WriteFile(launched, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+				os.Exit(1)
+			}
+		}
 		if gate := os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE"); gate != "" {
-			for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			for deadline := time.Now().Add(45 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 				if _, err := os.Stat(gate); err == nil {
 					break
 				}
@@ -266,7 +271,7 @@ func TestSharedServerLauncherUsesArgumentBuilder(t *testing.T) {
 	commands := 0
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "start" || fn.Recv == nil {
+		if !ok || fn.Name.Name != "launch" || fn.Recv == nil {
 			continue
 		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
@@ -719,4 +724,311 @@ func TestEnsureKeepsSlowBackendWithoutReplacement(t *testing.T) {
 	if err != nil || state.PID != original.PID || !processIsRunning(original.PID) {
 		t.Fatalf("original backend was lost: original PID=%d, record PID=%d, err=%v", original.PID, state.PID, err)
 	}
+}
+
+func TestEnsureStartupRecordMatrix(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type startupCase struct {
+		root, image       string
+		busy, replacement bool
+	}
+	var matrix []startupCase
+	for _, root := range []string{"alive", "gone", "reused"} {
+		for _, image := range []string{"present", "changed", "missing"} {
+			for _, busy := range []bool{false, true} {
+				for _, replacement := range []bool{false, true} {
+					matrix = append(matrix, startupCase{root, image, busy, replacement})
+				}
+			}
+		}
+	}
+	for _, test := range matrix {
+		name := fmt.Sprintf("%s/%s/busy=%t/replacement=%t", test.root, test.image, test.busy, test.replacement)
+		t.Run(name, func(t *testing.T) {
+			manager := isolatedStartupManager(t)
+			manager.allowAlternatePort = true
+			t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+			t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER", "1")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			verified := test.root == "alive" && test.image == "present"
+			oldPort := manager.config.SharedAppServerPort
+			var listener net.Listener
+			if test.busy && !verified {
+				listener = newTestLoopbackListener(t)
+				defer listener.Close()
+				oldPort = listener.Addr().(*net.TCPAddr).Port
+				manager.config.SharedAppServerPort = oldPort
+				manager.endpoint = fmt.Sprintf("ws://127.0.0.1:%d", oldPort)
+			}
+
+			var original sharedServerState
+			switch test.root {
+			case "alive", "gone":
+				if !verified || !test.busy {
+					t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE", filepath.Join(manager.dataDir, "old-listener"))
+				}
+				if err := manager.start(executable); err != nil {
+					t.Fatal(err)
+				}
+				original, err = manager.readState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				record := sharedServerCleanupRecords.byPath[manager.cleanupRecordKey()]
+				if test.root == "gone" {
+					handle, err := openSharedServerProcess(original.PID, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer windows.CloseHandle(handle)
+					if err := terminateBackendJob(ctx, record.job); err != nil {
+						t.Fatal(err)
+					}
+					_ = windows.CloseHandle(record.job)
+					delete(sharedServerCleanupRecords.byPath, manager.cleanupRecordKey())
+				} else {
+					// Hold a separate handle to the fixture so the test can clean it up
+					// even after startup replaces its unverified record.
+					handle, err := openSharedServerProcess(original.PID, windows.PROCESS_TERMINATE)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						_ = windows.TerminateProcess(handle, 1)
+						_ = windows.CloseHandle(handle)
+					})
+				}
+				t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE", "")
+			case "reused":
+				original = ownedStateFixture(t, manager, executable, os.Getpid())
+				original.StartedAt = time.Now().Add(-time.Hour).UTC()
+			}
+			switch test.image {
+			case "changed":
+				original.ExecutableHash = strings.Repeat("0", 64)
+			case "missing":
+				original.Executable = filepath.Join(manager.dataDir, "removed", "codex.exe")
+			}
+			if err := writeJSONAtomic(manager.statePath(), original); err != nil {
+				t.Fatal(err)
+			}
+			if test.image != "present" {
+				t.Cleanup(func() {
+					// The record is intentionally unverified. Release the fixture's
+					// old job handle if it was never superseded.
+					key := manager.cleanupRecordKey()
+					record := sharedServerCleanupRecords.byPath[key]
+					if record.job != 0 && record.pid == original.PID {
+						_ = windows.CloseHandle(record.job)
+						delete(sharedServerCleanupRecords.byPath, key)
+					}
+				})
+			}
+			var replacement string
+			if test.replacement {
+				replacement = writeStartupReplacement(t, executable)
+			}
+
+			err := manager.Ensure(ctx)
+			got, stateErr := manager.readState()
+			if stateErr != nil {
+				t.Fatal(stateErr)
+			}
+			switch {
+			case verified && test.busy:
+				if err != nil || got.PID != original.PID {
+					t.Fatalf("ready original not adopted: pid=%d, err=%v", got.PID, err)
+				}
+			case test.replacement:
+				if err != nil || got.PID == original.PID || got.Executable != replacement {
+					t.Fatalf("replacement did not become ready: pid=%d, err=%v", got.PID, err)
+				}
+				if listener != nil && endpointPort(got.Endpoint) == oldPort {
+					t.Fatal("replacement used the busy old port")
+				}
+			default:
+				if !errors.Is(err, errSharedServerUnavailable) || got != original {
+					t.Fatalf("failed startup changed the original record: pid=%d, err=%v", got.PID, err)
+				}
+			}
+			if test.root == "alive" {
+				wantAlive := !verified || test.busy || !test.replacement
+				if processIsRunning(original.PID) != wantAlive {
+					t.Fatalf("original process alive = %t, want %t", !wantAlive, wantAlive)
+				}
+			}
+			if listener != nil {
+				connection, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+				if err != nil {
+					t.Fatalf("old listener unavailable: %v", err)
+				}
+				_ = connection.Close()
+			}
+		})
+	}
+}
+
+func TestEnsureKeepsSlowBackendWhenReplacementCannotStart(t *testing.T) {
+	manager := isolatedStartupManager(t)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE", filepath.Join(manager.dataDir, "old-listener"))
+	if err := manager.start(executable); err != nil {
+		t.Fatal(err)
+	}
+	original, err := manager.readState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeStartupReplacement(t, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := manager.Ensure(ctx); !errors.Is(err, errSharedServerUnavailable) {
+		t.Fatalf("expected an unavailable replacement, got %v", err)
+	}
+	got, err := manager.readState()
+	if err != nil || got != original || !processIsRunning(original.PID) {
+		t.Fatalf("original backend was lost: pid=%d, err=%v", got.PID, err)
+	}
+}
+
+func TestEnsureKeepsOriginalWhileReplacementIsUnready(t *testing.T) {
+	manager := isolatedStartupManager(t)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE", filepath.Join(manager.dataDir, "old-listener"))
+	if err := manager.start(executable); err != nil {
+		t.Fatal(err)
+	}
+	original, err := manager.readState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeStartupReplacement(t, executable)
+	launched := filepath.Join(manager.dataDir, "candidate-started")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LAUNCHED", launched)
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER_GATE", filepath.Join(manager.dataDir, "candidate-listener"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	done := make(chan struct{})
+	var ensureErr error
+	go func() {
+		defer close(done)
+		ensureErr = manager.Ensure(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var candidatePID int
+	for candidatePID == 0 {
+		select {
+		case <-done:
+			t.Fatalf("Ensure returned before the replacement was ready: %v", ensureErr)
+		case <-ctx.Done():
+			t.Fatal("replacement never started")
+		case <-ticker.C:
+			if data, err := os.ReadFile(launched); err == nil {
+				candidatePID, _ = strconv.Atoi(string(data))
+			}
+		}
+	}
+	if got, err := manager.readState(); err != nil || got != original || !processIsRunning(original.PID) {
+		t.Fatalf("original was replaced before readiness: pid=%d, err=%v", got.PID, err)
+	}
+	cancel()
+	<-done
+	if !errors.Is(ensureErr, context.Canceled) || processIsRunning(candidatePID) {
+		t.Fatalf("cancelled startup did not clean up the candidate: %v", ensureErr)
+	}
+	if got, err := manager.readState(); err != nil || got != original || !processIsRunning(original.PID) {
+		t.Fatalf("cancelled startup lost original: pid=%d, err=%v", got.PID, err)
+	}
+}
+
+func TestEnsureUsesConfiguredPortWhenOldOwnershipBecomesUnverifiable(t *testing.T) {
+	manager := isolatedStartupManager(t)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD", "1")
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER", "1")
+	if err := manager.start(executable); err != nil {
+		t.Fatal(err)
+	}
+	old, err := manager.readState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openSharedServerProcess(old.PID, windows.PROCESS_TERMINATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	defer windows.TerminateProcess(handle, 1)
+
+	port := newTestLoopbackListener(t)
+	configured := port.Addr().(*net.TCPAddr).Port
+	_ = port.Close()
+	if err := manager.updateConfiguredPort(configured); err != nil {
+		t.Fatal(err)
+	}
+	writeStartupReplacement(t, executable)
+	getProcessTimes := ownershipGetProcessTimes
+	defer func() { ownershipGetProcessTimes = getProcessTimes }()
+	oldQueries := 0
+	ownershipGetProcessTimes = func(handle windows.Handle, created, exited, kernel, user *windows.Filetime) error {
+		pid, _ := windows.GetProcessId(handle)
+		if int(pid) == old.PID {
+			oldQueries++
+			if oldQueries > 1 {
+				return windows.ERROR_ACCESS_DENIED
+			}
+		}
+		return getProcessTimes(handle, created, exited, kernel, user)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := manager.Ensure(ctx); err != nil {
+		t.Fatalf("unverified old endpoint blocked the configured port: %v", err)
+	}
+	state, err := manager.readState()
+	if err != nil || endpointPort(state.Endpoint) != configured || state.PID == old.PID || !processIsRunning(old.PID) {
+		t.Fatalf("startup did not preserve the unverified process and switch to the configured port: pid=%d, err=%v", state.PID, err)
+	}
+}
+
+func writeStartupReplacement(t *testing.T, executable string) string {
+	t.Helper()
+	path := filepath.Join(os.Getenv("LOCALAPPDATA"), "OpenAI", "Codex", "bin", "codex.exe")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	image := []byte("invalid executable")
+	if executable != "" {
+		var err error
+		image, err = os.ReadFile(executable)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path, image, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

@@ -34,14 +34,18 @@ func hiddenInheritedConsoleAttributes() *syscall.SysProcAttr {
 var procResumeBackend = modTransportNTDLL.NewProc("NtResumeProcess")
 
 // Start suspended so the backend cannot create a child before it joins the
-// job. Explicit termination allows an active backend to survive a manager
-// process exit, as it did before; a later process can adopt its record.
+// job. If the manager exits during readiness checks, Windows cleans up the
+// unpublished backend. Publishing clears that flag so the backend can be adopted.
 func startProcessInJob(command *exec.Cmd) (windows.Handle, time.Time, error) {
 	if err := procResumeBackend.Find(); err != nil {
 		return 0, time.Time{}, err
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if err := setBackendJobKillOnClose(job, true); err != nil {
+		_ = windows.CloseHandle(job)
 		return 0, time.Time{}, err
 	}
 	command.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
@@ -72,6 +76,16 @@ func startProcessInJob(command *exec.Cmd) (windows.Handle, time.Time, error) {
 		return abort(windows.NTStatus(status))
 	}
 	return job, time.Unix(0, created).UTC(), nil
+}
+
+func setBackendJobKillOnClose(job windows.Handle, enabled bool) error {
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if enabled {
+		limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	}
+	_, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	return err
 }
 
 func terminateBackendJob(ctx context.Context, job windows.Handle) error {
