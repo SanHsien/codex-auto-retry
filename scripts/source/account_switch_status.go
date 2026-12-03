@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -16,7 +19,16 @@ type accountSwitchStatus struct {
 	Reason    string     `json:"reason,omitempty"`
 }
 
-const accountSwitchStatusCorrupt = "switch_status_corrupt"
+const (
+	accountSwitchStatusCorrupt       = "switch_status_corrupt"
+	accountSwitchStatusUnknownReason = "switch_status_unknown_reason"
+)
+
+type accountSwitchRecoveryMetadata struct {
+	Size       *int64     `json:"size,omitempty"`
+	ModifiedAt *time.Time `json:"modified_at,omitempty"`
+	SHA256     string     `json:"sha256,omitempty"`
+}
 
 func (m *managementService) accountSwitchStatusPath() string {
 	return accountSwitchStatusPath(m.dataDir)
@@ -28,52 +40,91 @@ func accountSwitchStatusPath(dataDir string) string {
 
 func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
 	status, _, _ := loadAccountSwitchStatus(m.accountSwitchStatusPath())
-	if status.Outcome == "unknown" {
-		if status.Deadline == nil && status.UpdatedAt != nil {
-			deadline := status.UpdatedAt.Add(accountSwitchRPCTimeout)
-			status.Deadline = &deadline
-		}
-		if status.Deadline != nil && !time.Now().Before(*status.Deadline) {
-			status.Outcome = "unknown_historical"
-		}
+	if status.Outcome == "unknown" && status.Deadline != nil && !time.Now().Before(*status.Deadline) {
+		status.Outcome = "unknown_historical"
 	}
 	return status
 }
 
 // An error identifies a record that needs quarantine. The returned fallback
-// can still enforce a complete deadline that precedes the damaged JSON.
-func loadAccountSwitchStatus(path string) (accountSwitchStatus, []byte, error) {
-	data, err := os.ReadFile(path)
+// retains the original deadline or derives one from the available timestamps.
+func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRecoveryMetadata, error) {
+	var metadata accountSwitchRecoveryMetadata
+	file, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return accountSwitchStatus{Outcome: "none"}, nil, nil
+		return accountSwitchStatus{Outcome: "none"}, metadata, nil
 	}
 	if err != nil {
-		return recoverAccountSwitchStatus(nil), nil, err
+		info, _ := os.Stat(path)
+		return corruptAccountSwitchStatus(nil, info, err)
 	}
+	defer file.Close()
+	info, _ := file.Stat()
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return corruptAccountSwitchStatus(nil, info, err)
+	}
+
 	var status accountSwitchStatus
 	if err := json.Unmarshal(data, &status); err != nil {
-		return recoverAccountSwitchStatus(data), data, err
+		return corruptAccountSwitchStatus(data, info, err)
 	}
-	if status.Reason == accountSwitchStatusCorrupt &&
-		(status.Outcome == "none" || (status.Outcome == "unknown" && status.Deadline != nil)) {
-		return status, nil, nil
+	switch status.Reason {
+	case "", accountSwitchStatusCorrupt, accountSwitchStatusUnknownReason:
+	default:
+		status.Reason = accountSwitchStatusUnknownReason
+	}
+	if status.Reason == accountSwitchStatusCorrupt && status.Outcome == "unknown" &&
+		status.Deadline != nil && !status.Deadline.IsZero() {
+		return status, metadata, nil
 	}
 	if status.UpdatedAt != nil && !status.UpdatedAt.IsZero() {
 		switch status.Outcome {
 		case "unknown":
-			return status, nil, nil
+			if status.Deadline == nil || status.Deadline.IsZero() {
+				deadline := status.UpdatedAt.Add(accountSwitchRPCTimeout)
+				status.Deadline = &deadline
+			}
+			return status, metadata, nil
 		case "switched", "login_required", "login_cancelled", "login_failed", "login_timed_out", "not_sent":
-			return status, nil, nil
+			return status, metadata, nil
 		}
 	}
-	return recoverAccountSwitchStatus(data), data, accountSwitchError("切換狀態格式錯誤", "Invalid switch status")
+	return corruptAccountSwitchStatus(data, info, fmt.Errorf("invalid switch status"))
 }
 
-func recoverAccountSwitchStatus(data []byte) accountSwitchStatus {
-	status := accountSwitchStatus{Outcome: "none", Reason: accountSwitchStatusCorrupt}
+func corruptAccountSwitchStatus(data []byte, info os.FileInfo, err error) (accountSwitchStatus, accountSwitchRecoveryMetadata, error) {
+	var metadata accountSwitchRecoveryMetadata
+	if info != nil {
+		size, modifiedAt := info.Size(), info.ModTime().UTC()
+		metadata.Size, metadata.ModifiedAt = &size, &modifiedAt
+	}
+	if data != nil {
+		metadata.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	return recoverAccountSwitchStatus(data, metadata.ModifiedAt), metadata, err
+}
+
+func recoverAccountSwitchStatus(data []byte, modifiedAt *time.Time) accountSwitchStatus {
+	status := accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusCorrupt}
+	readAccountSwitchTimestamps(data, &status)
+	if status.Deadline == nil {
+		reference := status.UpdatedAt
+		if reference == nil {
+			reference = modifiedAt
+		}
+		if reference != nil && !reference.IsZero() {
+			deadline := reference.Add(accountSwitchRPCTimeout)
+			status.Deadline = &deadline
+		}
+	}
+	return status
+}
+
+func readAccountSwitchTimestamps(data []byte, status *accountSwitchStatus) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if first, err := decoder.Token(); err != nil || first != json.Delim('{') {
-		return status
+		return
 	}
 	for decoder.More() {
 		key, err := decoder.Token()
@@ -90,45 +141,36 @@ func recoverAccountSwitchStatus(data []byte) accountSwitchStatus {
 		}
 		switch key {
 		case "deadline":
-			status.Outcome, status.Deadline = "unknown", &timestamp
+			status.Deadline = &timestamp
 		case "updated_at":
 			status.UpdatedAt = &timestamp
 		}
 	}
-	return status
 }
 
-// Keep the original bytes before atomically replacing the active file, so a
-// crash during recovery cannot erase a still-enforceable deadline.
-func quarantineAccountSwitchStatus(path string, data []byte, status accountSwitchStatus) error {
+// Save only the recovery metadata, then atomically replace the active record.
+func quarantineAccountSwitchStatus(path string, metadata accountSwitchRecoveryMetadata, status accountSwitchStatus) error {
 	archive, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".corrupt-*")
 	if err != nil {
 		return err
 	}
-	defer archive.Close()
-	if data == nil {
-		// The original could not be opened to copy it. Rename it if Windows
-		// permits that, even though there is no deadline to carry forward.
-		if err := archive.Close(); err != nil {
+	err = json.NewEncoder(archive).Encode(metadata)
+	if err == nil {
+		err = archive.Sync()
+	}
+	closeErr := archive.Close()
+	if err != nil || closeErr != nil {
+		_ = os.Remove(archive.Name())
+		if err != nil {
 			return err
 		}
-		if err := replaceJSONFile(path, archive.Name()); err != nil {
-			_ = os.Remove(archive.Name())
-			return err
-		}
-	} else {
-		if _, err := archive.Write(data); err != nil {
-			return err
-		}
-		if err := archive.Sync(); err != nil {
-			return err
-		}
+		return closeErr
 	}
 	return writeJSONAtomic(path, status)
 }
 
 func logAccountSwitchStatusRecovery(dataDir string, err error) {
-	message := "account switch status corrupt or unreadable; original preserved"
+	message := "account switch status corrupt or unreadable; recovery metadata saved"
 	if err != nil {
 		message = "account switch status corrupt or unreadable; quarantine or status write failed"
 	}

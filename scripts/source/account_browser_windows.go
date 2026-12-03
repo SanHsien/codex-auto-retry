@@ -82,6 +82,12 @@ func launchAccountBrowserProcess(ctx context.Context, cmd *exec.Cmd, authURL str
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// Shell may have started a browser directly in the job. Preserve
+		// that browser when the helper has finished its handoff.
+		limits.BasicLimitInformation.LimitFlags = 0
+		if _, clearErr := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); clearErr != nil {
+			return clearErr
+		}
 		return err
 	}
 }

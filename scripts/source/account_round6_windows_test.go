@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +34,14 @@ func TestRound6CorruptSwitchStatus(t *testing.T) {
 			if err := os.WriteFile(path, []byte(corrupt), 0600); err != nil {
 				t.Fatal(err)
 			}
+			mtime := now.Add(-accountSwitchRPCTimeout - time.Second)
+			if err := os.Chtimes(path, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := d.tick(context.Background(), now); err != nil {
 				t.Fatalf("corrupt switch status stopped the daemon: %v", err)
 			}
@@ -58,14 +68,21 @@ func TestRound6CorruptSwitchStatus(t *testing.T) {
 			}
 			archives, err := filepath.Glob(path + ".corrupt-*")
 			if err != nil || len(archives) != 1 {
-				t.Fatalf("expected one preserved corrupt status file: %v %v", archives, err)
+				t.Fatalf("expected one recovery metadata file: %v %v", archives, err)
 			}
 			data, err := os.ReadFile(archives[0])
-			if err != nil || string(data) != corrupt {
-				t.Errorf("corrupt file was not preserved: %q %v", data, err)
+			var metadata struct {
+				Size       int64     `json:"size"`
+				ModifiedAt time.Time `json:"modified_at"`
+				SHA256     string    `json:"sha256"`
+			}
+			if err != nil || json.Unmarshal(data, &metadata) != nil ||
+				metadata.Size != info.Size() || !metadata.ModifiedAt.Equal(info.ModTime()) ||
+				metadata.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(corrupt))) {
+				t.Errorf("incorrect recovery metadata: %q %v", data, err)
 			}
 			logData, err := os.ReadFile(filepath.Join(d.dataDir, "logs", "account-switch.log"))
-			if err != nil || !strings.Contains(string(logData), "original preserved") {
+			if err != nil || !strings.Contains(string(logData), "recovery metadata saved") {
 				t.Errorf("corruption was not logged: %q %v", logData, err)
 			}
 		})
@@ -163,9 +180,21 @@ func TestRound6BrowserFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if mode == "descendant" {
+	if mode == "descendant" || mode == "success" {
 		child := exec.Command(os.Args[0], "-test.run=^TestRound6BrowserFixture$")
 		child.Env = append(os.Environ(), "CAR_ROUND6_BROWSER_MODE=child")
+		if mode == "success" {
+			if err := child.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer child.Process.Release()
+			for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
+				if data, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && string(data) == strconv.Itoa(child.Process.Pid) {
+					return
+				}
+			}
+			t.Fatal("browser child did not signal readiness")
+		}
 		if err := child.Run(); err != nil {
 			t.Fatal(err)
 		}

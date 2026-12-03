@@ -80,14 +80,14 @@ func checkAccountDispatchDeadline(dataDir string) error {
 		// repair the status, while all can enforce any recoverable deadline.
 		if repair, err := acquireInstanceLock(path + ".repair.lock"); err == nil {
 			defer repair.Close()
-			current, data, readErr := loadAccountSwitchStatus(path)
+			current, metadata, readErr := loadAccountSwitchStatus(path)
 			status = current
-			if readErr != nil {
-				logAccountSwitchStatusRecovery(dataDir, quarantineAccountSwitchStatus(path, data, status))
+			if readErr != nil && status.Deadline != nil {
+				logAccountSwitchStatusRecovery(dataDir, quarantineAccountSwitchStatus(path, metadata, status))
 			}
 		}
 	}
-	if status.Outcome == "unknown" && status.Deadline != nil && time.Now().Before(*status.Deadline) {
+	if status.Outcome == "unknown" && (status.Deadline == nil || time.Now().Before(*status.Deadline)) {
 		return errAccountRetryLockBusy
 	}
 	return nil
