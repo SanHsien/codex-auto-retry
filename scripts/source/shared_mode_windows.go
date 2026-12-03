@@ -58,7 +58,7 @@ var stopOwnedTerminate = terminateVerifiedProcessTree
 // server. Tests replace it so they never depend on real connections.
 var sharedServerHasClients = liveSharedServerHasClients
 
-// Once termination starts, allow time for Windows to finish it.
+// Once termination starts, allow time for Windows to finish the process tree.
 const stopOwnedTerminateTimeout = 5 * time.Second
 
 var startupSharedServerEndpointProbe = func(ctx context.Context, endpoint string) error {
@@ -329,14 +329,21 @@ func cleanupSharedBackendWithoutConfig(ctx context.Context, dataDir string) erro
 	return manager.CleanupIfUnused(ctx)
 }
 
+func (m *sharedServerManager) shouldDeferStop() bool {
+	if m == nil {
+		return false
+	}
+	state, err := m.readState()
+	return err == nil && m.sharedServerStateOwnedForCleanup(state) && m.liveServerInUse(state)
+}
+
 // liveServerInUse keeps a running server while Desktop is open or another
 // program, such as a command-line client, is connected to it. If connections
 // cannot be read, assume the server is in use.
 func (m *sharedServerManager) liveServerInUse(state sharedServerState) bool {
-	return processIsRunning(state.PID) && m.serverHasPotentialUsers(state)
-}
-
-func (m *sharedServerManager) serverHasPotentialUsers(state sharedServerState) bool {
+	if !processIsRunning(state.PID) {
+		return false
+	}
 	if m.desktopIsRunning() {
 		return true
 	}
@@ -398,21 +405,15 @@ func (m *sharedServerManager) ownedEnvironmentBackupMatchesCurrent() bool {
 	return err == nil && present && current == backup.InstalledValue
 }
 
-// CleanupIfUnused restores the owned environment and stops the backend once
-// a live root is no longer in use.
+// CleanupIfUnused restores the owned environment and stops the owned server
+// only after Codex Desktop is gone when that server is still alive. A dead
+// server has no process to disrupt, so its stale state and endpoint backup can
+// be removed immediately.
 func (m *sharedServerManager) CleanupIfUnused(ctx context.Context) error {
-	if m == nil {
+	if m == nil || !m.hasOwnedCleanupArtifacts() {
 		return nil
 	}
-	state, stateErr := m.readCleanupState()
-	ownedState := stateErr == nil && m.sharedServerStateOwnedForCleanup(state)
-	if !ownedState && !m.ownedEnvironmentBackupMatchesCurrent() {
-		if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
-			return stateErr
-		}
-		return nil
-	}
-	if ownedState && m.liveServerInUse(state) {
+	if m.shouldDeferStop() {
 		return errSharedServerMigrationDeferred
 	}
 	_, environmentErr := restoreOwnedSharedEnvironment(m.dataDir, m.ownedLegacyEndpoints(ctx)...)
@@ -463,51 +464,44 @@ func (m *sharedServerManager) ValidateOwned(ctx context.Context) error {
 	return nil
 }
 
-func (m *sharedServerManager) readCleanupState() (sharedServerState, error) {
-	state, err := m.readState()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return state, fmt.Errorf("%w: %w: %w", errSharedServerCleanupIncomplete, errSharedServerCleanupReadFailed, err)
-	}
-	return state, err
-}
-
 func (m *sharedServerManager) StopOwned(ctx context.Context) error {
-	sharedServerCleanupRecords.Lock()
-	defer sharedServerCleanupRecords.Unlock()
-	state, err := m.readCleanupState()
+	state, err := m.readState()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return err
+		return nil
 	}
-	key := m.cleanupRecordKey()
-	record := sharedServerCleanupRecords.byPath[key]
 	if !m.sharedServerStateOwnedForCleanup(state) {
 		return nil
 	}
-	if record.pid != state.PID || !record.startedAt.Equal(state.StartedAt) {
-		record = sharedServerCleanupRecord{pid: state.PID, startedAt: state.StartedAt}
+	if m.liveServerInUse(state) {
+		// Do not terminate a live server that Desktop or another client may be using.
+		return errSharedServerMigrationDeferred
 	}
-	if !record.complete {
-		if err := m.terminateRecordedBackend(ctx, state, record); err != nil {
-			return err
+	if processIsRunning(state.PID) {
+		// A live PID must still prove ownership before it can be terminated. A
+		// dead PID, however, cannot be confused with another process and its
+		// stale state file is safe to remove. Older state records without a
+		// creation timestamp are explicitly unknown rather than silently treated
+		// as cleaned; this prevents an unrelated PID from being terminated while
+		// keeping the unresolved state visible for a deliberate repair.
+		if state.StartedAt.IsZero() {
+			return errSharedServerOwnershipUnknown
 		}
-		record.complete = true
-		sharedServerCleanupRecords.byPath[key] = record
-	}
-	if err := os.Remove(m.statePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: remove shared-server record: %w", errSharedServerCleanupIncomplete, err)
-	}
-	if record.job != 0 {
-		_ = windows.CloseHandle(record.job)
-	}
-	delete(sharedServerCleanupRecords.byPath, key)
-	return nil
-}
-
-func (m *sharedServerManager) terminateRecordedBackend(ctx context.Context, state sharedServerState, record sharedServerCleanupRecord) error {
-	if record.job != 0 {
+		handle, verified := openOwnedSharedServerProcess(ctx, state)
+		if !verified {
+			return errSharedServerOwnershipUnknown
+		}
+		defer windows.CloseHandle(handle)
+		if !executableMatchesNow(state) {
+			// Drop the stale entry so later checks do not reach this point again
+			// and reread the whole file each time.
+			resetExecutableHashCache()
+			return errSharedServerOwnershipUnknown
+		}
+		// The checks above can take seconds, so make sure nothing started using
+		// the server in the meantime.
 		if m.liveServerInUse(state) {
 			return errSharedServerMigrationDeferred
 		}
@@ -515,56 +509,21 @@ func (m *sharedServerManager) terminateRecordedBackend(ctx context.Context, stat
 			return err
 		}
 		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
-		defer cancel()
-		if err := terminateBackendJob(terminateCtx, record.job); err != nil {
-			return fmt.Errorf("%w: terminate backend job: %w", errSharedServerCleanupIncomplete, err)
+		err := m.terminateOwnedBackend(terminateCtx, state, handle)
+		cancel()
+		if err != nil {
+			return err
 		}
-		return nil
+	} else {
+		terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
+		err := m.terminateOwnedBackend(terminateCtx, state, 0)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
-	handle, err := openSharedServerProcess(state.PID, windows.PROCESS_TERMINATE)
-	// Without a job or a live verified root, a snapshot cannot establish
-	// descendant ownership from a stale parent PID.
-	if processGoneError(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("%w: %w", errSharedServerOwnershipUnknown, err)
-	}
-	defer windows.CloseHandle(handle)
-	return m.stopOwnedProcess(ctx, handle, state)
-}
-
-func (m *sharedServerManager) stopOwnedProcess(ctx context.Context, handle windows.Handle, state sharedServerState) error {
-	running, err := processHandleRunning(handle)
-	if err != nil {
-		return errSharedServerOwnershipUnknown
-	}
-	if !running {
-		return nil
-	}
-	if m.serverHasPotentialUsers(state) {
-		return errSharedServerMigrationDeferred
-	}
-	if !stopOwnedOwnershipProbe(ctx, handle, state) {
-		return errSharedServerOwnershipUnknown
-	}
-	if !executableMatchesNow(state) {
-		// Refresh the cached hash before later checks decide whether to try again.
-		resetExecutableHashCache()
-		return errSharedServerOwnershipUnknown
-	}
-	// Recheck client usage after the potentially slow executable read.
-	if m.serverHasPotentialUsers(state) {
-		return errSharedServerMigrationDeferred
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	terminateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopOwnedTerminateTimeout)
-	defer cancel()
-	if err := stopOwnedTerminate(terminateCtx, handle); err != nil {
-		return fmt.Errorf("%w: %w", errSharedServerCleanupIncomplete, err)
-	}
+	_ = os.Remove(filepath.Join(m.dataDir, "shared-server.json"))
+	m.forgetBackendJob(state)
 	return nil
 }
 

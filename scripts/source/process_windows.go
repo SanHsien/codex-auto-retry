@@ -300,14 +300,21 @@ func terminateProcessHandle(ctx context.Context, handle windows.Handle) error {
 	}
 	// TerminateProcess can return ACCESS_DENIED while the process is already
 	// exiting. Its handle may not be signaled until that exit completes.
+	if err := waitForProcessExit(ctx, handle); err != nil {
+		return errors.Join(terminateErr, err)
+	}
+	return nil
+}
+
+func waitForProcessExit(ctx context.Context, handle windows.Handle) error {
 	deadline, _ := ctx.Deadline() // Cleanup and migration bound the tree wait.
 	waitMillis := max(time.Until(deadline).Milliseconds(), 0)
 	result, err := windows.WaitForSingleObject(handle, uint32(waitMillis))
 	if err != nil {
-		return errors.Join(terminateErr, err)
+		return err
 	}
 	if result != windows.WAIT_OBJECT_0 {
-		return errors.Join(terminateErr, fmt.Errorf("waiting for process termination: result %d", result))
+		return fmt.Errorf("waiting for process termination: result %d", result)
 	}
 	return nil
 }

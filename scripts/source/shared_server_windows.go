@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,15 +26,12 @@ import (
 const (
 	sharedServerLaunchMode            = "hidden_inherited_console_v1"
 	sharedServerProcessStartTolerance = 15 * time.Second
-	sharedServerStartupTimeout        = 12 * time.Second
 )
 
 var desktopRunningProbe = codexDesktopRunning
 
 var (
 	errSharedServerUnavailable       = errors.New("shared Codex app-server is unavailable")
-	errSharedServerCleanupIncomplete = errors.New("shared Codex app-server cleanup incomplete")
-	errSharedServerCleanupReadFailed = errors.New("cannot confirm shared Codex app-server cleanup record")
 	errSharedServerOwnershipUnknown  = errors.New("shared Codex app-server ownership could not be verified")
 	errSharedServerPortConflict      = errors.New("shared Codex app-server port is occupied")
 	errSharedServerPortReserved      = errors.New("shared Codex app-server port is reserved by Windows")
@@ -53,27 +49,6 @@ type sharedServerState struct {
 	Version        string    `json:"version"`
 	StartedAt      time.Time `json:"started_at"`
 	LaunchMode     string    `json:"launch_mode,omitempty"`
-}
-
-type sharedServerCleanupRecord struct {
-	pid       int
-	startedAt time.Time
-	job       windows.Handle
-	complete  bool
-}
-
-// Several managers can operate on the same data directory in one process.
-var sharedServerCleanupRecords = struct {
-	sync.Mutex
-	byPath map[string]sharedServerCleanupRecord
-}{byPath: make(map[string]sharedServerCleanupRecord)}
-
-func (m *sharedServerManager) statePath() string {
-	return filepath.Join(m.dataDir, "shared-server.json")
-}
-
-func (m *sharedServerManager) cleanupRecordKey() string {
-	return strings.ToLower(m.statePath())
 }
 
 type sharedServerManager struct {
@@ -99,13 +74,10 @@ func (m *sharedServerManager) sharedServerStateOwnedByPlugin(state sharedServerS
 }
 
 func (m *sharedServerManager) sharedServerStateOwnedForCleanup(state sharedServerState) bool {
-	return sharedServerHasOwnerMarker(state) && state.ExecutableHash == cachedExecutableHash(state.Executable)
-}
-
-func sharedServerHasOwnerMarker(state sharedServerState) bool {
 	return state.Owner == sharedServerOwner && strings.TrimSpace(state.Version) != "" &&
 		validSharedServerEndpoint(state.Endpoint, endpointPort(state.Endpoint)) &&
-		filepath.IsAbs(state.CodexHome) && state.Executable != "" && state.ExecutableHash != ""
+		filepath.IsAbs(state.CodexHome) && state.Executable != "" &&
+		state.ExecutableHash != "" && state.ExecutableHash == cachedExecutableHash(state.Executable)
 }
 
 func (m *sharedServerManager) adoptSharedServerState(state *sharedServerState) error {
@@ -150,127 +122,152 @@ func (m *sharedServerManager) SupportsHome(value string) bool {
 func (m *sharedServerManager) Ensure(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sharedServerCleanupRecords.Lock()
-	defer sharedServerCleanupRecords.Unlock()
 	m.refreshConfiguredPort()
 	_, desiredMCPConfigHash, err := loadCodexAppMCPOverride()
 	if err != nil {
 		return fmt.Errorf("%w: codex_app MCP configuration: %v", errSharedAppServerConfigInvalid, err)
 	}
-	// Prefer a verified backend even when the saved preference points to a
-	// different port. After a watchdog restart it may still be starting.
-	previous, stateErr := m.readState()
-	verified := stateErr == nil && m.verifiedStartupBackend(ctx, previous)
-	port := m.config.SharedAppServerPort
-	if verified {
-		oldPort := endpointPort(previous.Endpoint)
-		if err := m.waitForSharedServer(ctx, previous); err == nil && m.verifiedStartupBackend(ctx, previous) {
-			if err := m.updateConfiguredPort(oldPort); err != nil {
-				return err
+	// A settings write or interrupted upgrade can leave config.json pointing at
+	// the old preferred port while the plugin-owned server is healthy on the
+	// already-recorded alternate port. Adopt that exact state before probing or
+	// selecting another port.
+	if state, stateErr := m.readState(); stateErr == nil && m.sharedServerStateOwnedForCleanup(state) && m.ownsProcess(ctx, state) {
+		if port := endpointPort(state.Endpoint); port >= 1024 && port <= 65535 {
+			if state.Endpoint != m.endpoint {
+				if updateErr := m.updateConfiguredPort(port); updateErr != nil {
+					return updateErr
+				}
 			}
-			if err := m.adoptSharedServerState(&previous); err != nil {
+			if probeErr := m.probe(ctx); probeErr == nil {
+				if err := m.adoptSharedServerState(&state); err != nil {
+					return fmt.Errorf("adopt shared app-server state: %w", err)
+				}
+				if m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
+					m.scheduleLaunchMigration()
+				}
+				return nil
+			}
+		}
+	}
+	if m.probe(ctx) == nil {
+		state, err := m.readState()
+		if err == nil && m.sharedServerStateOwnedByPlugin(state) && m.ownsProcess(ctx, state) {
+			if err := m.adoptSharedServerState(&state); err != nil {
 				return fmt.Errorf("adopt shared app-server state: %w", err)
 			}
-			if m.sharedServerNeedsMigration(previous, desiredMCPConfigHash) {
+			if m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
 				m.scheduleLaunchMigration()
 			}
 			return nil
 		}
-		verified = m.verifiedStartupBackend(ctx, previous)
-		if verified {
-			if m.desktopIsRunning() {
-				return errSharedServerMigrationDeferred
-			}
-			port = oldPort
+		if err == nil && m.sharedServerStateOwnedForCleanup(state) && state.Endpoint == m.endpoint && processIsRunning(state.PID) {
+			// The endpoint is recorded as ours, but the ownership probe could not
+			// verify the live command line. Do not create a second server or switch
+			// ports while Desktop may still be connected to this one.
+			return errSharedServerPortConflict
+		}
+		if !m.allowAlternatePort {
+			return errSharedServerPortConflict
+		}
+		if err := m.selectAlternatePort(); err != nil {
+			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	address := fmt.Sprintf("127.0.0.1:%d", m.config.SharedAppServerPort)
+	connection, err := net.DialTimeout("tcp", address, 300*time.Millisecond)
+	if err == nil {
+		_ = connection.Close()
+		state, stateErr := m.readState()
+		if stateErr == nil && m.sharedServerStateOwnedByPlugin(state) && m.ownsProcess(ctx, state) {
+			if err := m.adoptSharedServerState(&state); err != nil {
+				return fmt.Errorf("adopt shared app-server state: %w", err)
+			}
+			// The listener may exist a little before the WebSocket handshake is
+			// ready. Give our own process a bounded chance to become healthy;
+			// if it does not, restart only that verified owned process.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				probeErr := m.probe(probeCtx)
+				cancel()
+				if probeErr == nil {
+					if m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
+						m.scheduleLaunchMigration()
+					}
+					return nil
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			if m.desktopIsRunning() {
+				// Do not tear down a route while the visible Desktop may still be
+				// using it. The next readiness probe can retry after Desktop closes.
+				return errSharedServerMigrationDeferred
+			}
+			if stopErr := m.StopOwned(ctx); stopErr != nil {
+				return stopErr
+			}
+		} else if stateErr == nil && m.sharedServerStateOwnedForCleanup(state) && state.Endpoint == m.endpoint && processIsRunning(state.PID) {
+			return errSharedServerPortConflict
+		} else {
+			if !m.allowAlternatePort {
+				return errSharedServerPortConflict
+			}
+			if err := m.selectAlternatePort(); err != nil {
+				return err
+			}
+		}
 	}
-	if err := checkSharedServerPort(port); err != nil {
+	if err := checkSharedServerPort(m.config.SharedAppServerPort); err != nil {
 		if !errors.Is(err, errSharedServerPortConflict) && !errors.Is(err, errSharedServerPortReserved) {
 			return err
 		}
 		if !m.allowAlternatePort {
 			return err
 		}
-		alternate, selectErr := selectAvailableSharedServerPort(port)
-		if selectErr != nil {
+		if selectErr := m.selectAlternatePort(); selectErr != nil {
 			return err
 		}
-		port = alternate
 	}
 	executable, err := findCodexExecutable()
 	if err != nil {
 		return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	state, job, err := m.launch(executable, fmt.Sprintf("ws://127.0.0.1:%d", port))
-	if err != nil {
+	if err := m.start(executable); err != nil {
 		return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
 	}
-	abort := func(err error) error {
-		return errors.Join(err, stopUnpublishedBackend(job))
-	}
-	if err := m.waitForSharedServer(ctx, state); err != nil {
-		return abort(err)
-	}
-	if !m.verifiedStartupBackend(ctx, state) {
-		return abort(errSharedServerUnavailable)
-	}
-	key := m.cleanupRecordKey()
-	oldRecord := sharedServerCleanupRecords.byPath[key]
-	oldPort := m.config.SharedAppServerPort
-	if err := m.updateConfiguredPort(port); err != nil {
-		return abort(err)
-	}
-	if err := m.publishBackend(state, job); err != nil {
-		return abort(errors.Join(err, m.updateConfiguredPort(oldPort)))
-	}
-	if port != oldPort && m.logger != nil {
-		m.logger.Printf("shared app-server selected alternate port=%d previous_port=%d", port, oldPort)
-	}
-	// Revalidate before retiring the original. Publishing first keeps the
-	// ready replacement available even when the old process can't be stopped.
-	if oldRecord.job != 0 {
-		defer windows.CloseHandle(oldRecord.job)
-	}
-	if verified && m.verifiedStartupBackend(ctx, previous) {
-		if oldRecord.pid != previous.PID || !oldRecord.startedAt.Equal(previous.StartedAt) {
-			oldRecord = sharedServerCleanupRecord{}
+	started := true
+	cleanup := func(err error) error {
+		if started {
+			cleanupSharedServer(m)
 		}
-		if err := m.terminateRecordedBackend(ctx, previous, oldRecord); err != nil && m.logger != nil {
-			m.logger.Printf("shared app-server original backend retained: %v", err)
-		}
+		return err
 	}
-	return nil
-}
-
-func (m *sharedServerManager) verifiedStartupBackend(ctx context.Context, state sharedServerState) bool {
-	return m.SupportsHome(state.CodexHome) && m.sharedServerStateOwnedForCleanup(state) && m.ownsProcess(ctx, state)
-}
-
-func (m *sharedServerManager) waitForSharedServer(ctx context.Context, state sharedServerState) error {
-	startupCtx, cancel := context.WithTimeout(ctx, sharedServerStartupTimeout)
-	defer cancel()
-	for startupCtx.Err() == nil {
-		probeCtx, cancelProbe := context.WithTimeout(startupCtx, 2*time.Second)
-		err := probeSharedServer(probeCtx, state.Endpoint)
-		cancelProbe()
-		if err == nil && sharedServerOwnsListener(endpointPort(state.Endpoint), state.PID) {
-			return nil
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := m.probe(probeCtx)
+		cancel()
+		if err == nil {
+			state, stateErr := m.readState()
+			if stateErr == nil && m.sharedServerStateOwnedByPlugin(state) && m.ownsProcess(ctx, state) {
+				if err := m.adoptSharedServerState(&state); err != nil {
+					return cleanup(fmt.Errorf("adopt shared app-server state: %w", err))
+				}
+				return nil
+			}
+			return cleanup(errSharedServerUnavailable)
 		}
 		select {
-		case <-startupCtx.Done():
+		case <-ctx.Done():
+			return cleanup(ctx.Err())
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return errSharedServerUnavailable
+	return cleanup(errSharedServerUnavailable)
 }
 
 func (m *sharedServerManager) refreshConfiguredPort() {
@@ -290,6 +287,27 @@ func (m *sharedServerManager) refreshConfiguredPort() {
 	}
 	m.config.SharedAppServerPort = stored.SharedAppServerPort
 	m.endpoint = fmt.Sprintf("ws://127.0.0.1:%d", stored.SharedAppServerPort)
+}
+
+func (m *sharedServerManager) selectAlternatePort() error {
+	if m == nil {
+		return errSharedServerUnavailable
+	}
+	port, err := selectAvailableSharedServerPort(m.config.SharedAppServerPort)
+	if err != nil {
+		return err
+	}
+	if port == m.config.SharedAppServerPort {
+		return nil
+	}
+	previousPort := m.config.SharedAppServerPort
+	if err := m.updateConfiguredPort(port); err != nil {
+		return err
+	}
+	if m.logger != nil {
+		m.logger.Printf("shared app-server selected alternate port=%d previous_port=%d", port, previousPort)
+	}
+	return nil
 }
 
 // selectAvailableSharedServerPort chooses a loopback port without touching the
@@ -402,27 +420,25 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 	if !m.sharedServerNeedsMigration(state, desiredMCPConfigHash) {
 		return nil
 	}
-	if m.desktopIsRunning() {
+	if desktopRunningProbe() {
 		return errSharedServerMigrationDeferred
 	}
-	if !m.sharedServerStateOwnedForCleanup(state) ||
-		!validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) ||
-		!m.SupportsHome(state.CodexHome) {
-		return errSharedServerPortConflict
-	}
-	executable := state.Executable
-	if info, statErr := os.Stat(executable); statErr != nil || info.IsDir() {
-		executable, err = findCodexExecutable()
+	if m.probe(ctx) == nil {
+		if !validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) ||
+			!m.SupportsHome(state.CodexHome) {
+			return errSharedServerPortConflict
+		}
+		handle, verified := openOwnedSharedServerProcess(ctx, state)
+		if !verified {
+			return errSharedServerPortConflict
+		}
+		stopCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err = m.terminateOwnedBackend(stopCtx, state, handle)
+		_ = windows.CloseHandle(handle)
+		cancel()
 		if err != nil {
 			return err
 		}
-	}
-	hash := executableHash(executable)
-	if hash == "" {
-		return errors.New("Codex executable hash could not be verified")
-	}
-	if err := m.StopOwned(ctx); err != nil {
-		return err
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
@@ -442,11 +458,22 @@ func (m *sharedServerManager) migrateLegacyLaunch(ctx context.Context) error {
 		_ = connection.Close()
 		return errSharedServerPortConflict
 	}
+	executable := state.Executable
+	if info, statErr := os.Stat(executable); statErr != nil || info.IsDir() {
+		executable, err = findCodexExecutable()
+		if err != nil {
+			return err
+		}
+	}
+	hash := executableHash(executable)
+	if hash == "" {
+		return errors.New("Codex executable hash could not be verified")
+	}
 	return m.start(executable)
 }
 
 func (m *sharedServerManager) readState() (sharedServerState, error) {
-	data, err := os.ReadFile(m.statePath())
+	data, err := os.ReadFile(filepath.Join(m.dataDir, "shared-server.json"))
 	if err != nil {
 		return sharedServerState{}, err
 	}
@@ -460,97 +487,8 @@ func (m *sharedServerManager) readState() (sharedServerState, error) {
 	return state, nil
 }
 
-var ownershipRequiredProcs = []*windows.LazyProc{
-	modTransportKernel32.NewProc("OpenProcess"),
-	modTransportKernel32.NewProc("QueryFullProcessImageNameW"),
-	modTransportKernel32.NewProc("GetProcessTimes"),
-	modTransportNTDLL.NewProc("NtQueryInformationProcess"),
-}
-
-var ownershipGetProcessTimes = windows.GetProcessTimes
-
-func (m *sharedServerManager) ownsProcess(ctx context.Context, state sharedServerState) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	handle, err := openSharedServerProcess(state.PID, 0)
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(handle)
-	return sharedServerProcessMatches(ctx, handle, state)
-}
-
-func openSharedServerProcess(pid int, extraAccess uint32) (windows.Handle, error) {
-	if pid <= 0 || uint64(pid) > uint64(^uint32(0)) {
-		return 0, windows.ERROR_INVALID_PARAMETER
-	}
-	return windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE|extraAccess, false, uint32(pid))
-}
-
-func sharedServerProcessMatches(ctx context.Context, handle windows.Handle, state sharedServerState) bool {
-	if ctx.Err() != nil || state.StartedAt.IsZero() || state.Executable == "" || state.Endpoint == "" {
-		return false
-	}
-	for _, proc := range ownershipRequiredProcs {
-		if proc.Find() != nil {
-			return false
-		}
-	}
-	var created, exited, kernel, user windows.Filetime
-	// Windows does not define the exit timestamp of a running process.
-	if err := ownershipGetProcessTimes(handle, &created, &exited, &kernel, &user); err != nil ||
-		created == (windows.Filetime{}) {
-		return false
-	}
-	if !processCreationTimeMatches(state.StartedAt, time.Unix(0, created.Nanoseconds())) {
-		return false
-	}
-	image := processImagePath(handle)
-	if image == "" || !strings.EqualFold(filepath.Clean(image), filepath.Clean(state.Executable)) {
-		return false
-	}
-	if !sharedServerCommandMatches(processCommandLine(handle), state.Endpoint) {
-		return false
-	}
-	running, err := processHandleRunning(handle)
-	return err == nil && running && ctx.Err() == nil
-}
-
-func sharedServerCommandMatches(commandLine, endpoint string) bool {
-	args, err := windows.DecomposeCommandLine(commandLine)
-	if err != nil || len(args) == 0 {
-		return false
-	}
-	args = args[1:] // The executable image is checked separately by handle.
-	base := sharedServerStartArguments(endpoint, "")
-	if slices.Equal(args, base) {
-		return true
-	}
-	if len(args) != len(base)+2 {
-		return false
-	}
-	override := args[len(args)-3] // The optional -c value precedes --listen.
-	return isGeneratedCodexAppMCPOverride(override) &&
-		slices.Equal(args, sharedServerStartArguments(endpoint, override))
-}
-
-// processCreationTimeMatches closes the PID-reuse window. A state record from
-// an older release may not contain StartedAt; treating that as unowned is
-// deliberately conservative because an identical Codex executable and
-// command line can be started independently by the user.
-func processCreationTimeMatches(startedAt, created time.Time) bool {
-	return !startedAt.IsZero() && !created.IsZero() &&
-		!created.Before(startedAt.Add(-sharedServerProcessStartTolerance)) &&
-		!created.After(startedAt.Add(sharedServerProcessStartTolerance))
-}
-
 func (m *sharedServerManager) probe(ctx context.Context) error {
-	return probeSharedServer(ctx, m.endpoint)
-}
-
-func probeSharedServer(ctx context.Context, endpoint string) error {
-	client, err := dialAppServerRPC(ctx, endpoint)
+	client, err := dialAppServerRPC(ctx, m.endpoint)
 	if err != nil {
 		return err
 	}
@@ -575,39 +513,24 @@ func (m *sharedServerManager) PrivateMemoryBytes(ctx context.Context) (uint64, e
 }
 
 func (m *sharedServerManager) start(executable string) error {
-	sharedServerCleanupRecords.Lock()
-	defer sharedServerCleanupRecords.Unlock()
-	if _, err := os.Lstat(m.statePath()); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: previous shared-server record is still present or unreadable", errSharedServerCleanupIncomplete)
-	}
-	state, job, err := m.launch(executable, m.endpoint)
-	if err != nil {
-		return err
-	}
-	if err := m.publishBackend(state, job); err != nil {
-		return errors.Join(err, stopUnpublishedBackend(job))
-	}
-	return nil
-}
-
-func (m *sharedServerManager) launch(executable, endpoint string) (sharedServerState, windows.Handle, error) {
 	if info, err := os.Stat(executable); err != nil || info.IsDir() {
-		return sharedServerState{}, 0, errors.New("Codex executable is missing")
+		return errors.New("Codex executable is missing")
 	}
 	hash := executableHash(executable)
 	if hash == "" {
-		return sharedServerState{}, 0, errors.New("Codex executable hash could not be verified")
+		return errors.New("Codex executable hash could not be verified")
 	}
 	mcpOverride, mcpConfigHash, err := loadCodexAppMCPOverride()
 	if err != nil {
-		return sharedServerState{}, 0, fmt.Errorf("%w: %v", errSharedAppServerConfigInvalid, err)
+		return fmt.Errorf("%w: %v", errSharedAppServerConfigInvalid, err)
 	}
-	command := exec.Command(executable, sharedServerStartArguments(endpoint, mcpOverride)...)
+	arguments := sharedServerStartArguments(m.endpoint, mcpOverride)
+	command := exec.Command(executable, arguments...)
 	command.Env = replaceEnvironmentValue(os.Environ(), "CODEX_HOME", m.codexHome)
 	command.Stdin = nil
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
-		return sharedServerState{}, 0, err
+		return err
 	}
 	defer devNull.Close()
 	command.Stdout = devNull
@@ -615,41 +538,23 @@ func (m *sharedServerManager) launch(executable, endpoint string) (sharedServerS
 	command.SysProcAttr = hiddenInheritedConsoleAttributes()
 	job, startedAt, err := startProcessInJob(command)
 	if err != nil {
-		return sharedServerState{}, 0, err
+		return err
 	}
 	pid := command.Process.Pid
+	if err := command.Process.Release(); err != nil {
+		return errors.Join(err, stopUnpublishedBackend(job))
+	}
 	state := sharedServerState{
-		PID: pid, Endpoint: endpoint, CodexHome: m.codexHome,
+		PID: pid, Endpoint: m.endpoint, CodexHome: m.codexHome,
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
 		ExecutableHash: hash, MCPConfigHash: mcpConfigHash,
 		StartedAt: startedAt, LaunchMode: sharedServerLaunchMode,
 	}
-	if err := command.Process.Release(); err != nil {
-		return sharedServerState{}, 0, errors.Join(err, stopUnpublishedBackend(job))
-	}
-	return state, job, nil
-}
-
-func stopUnpublishedBackend(job windows.Handle) error {
-	defer windows.CloseHandle(job)
-	ctx, cancel := context.WithTimeout(context.Background(), stopOwnedTerminateTimeout)
-	defer cancel()
-	return terminateBackendJob(ctx, job)
-}
-
-// The caller holds sharedServerCleanupRecords while replacing a record.
-func (m *sharedServerManager) publishBackend(state sharedServerState, job windows.Handle) error {
-	if err := setBackendJobKillOnClose(job, false); err != nil {
-		return err
-	}
-	if err := writeJSONAtomic(m.statePath(), state); err != nil {
-		return err
-	}
-	sharedServerCleanupRecords.byPath[m.cleanupRecordKey()] = sharedServerCleanupRecord{
-		pid: state.PID, startedAt: state.StartedAt, job: job,
+	if err := m.recordBackendJob(state, job); err != nil {
+		return errors.Join(err, stopUnpublishedBackend(job))
 	}
 	if m.logger != nil {
-		m.logger.Printf("shared app-server started pid=%d port=%d", state.PID, endpointPort(state.Endpoint))
+		m.logger.Printf("shared app-server starting pid=%d port=%d", pid, m.config.SharedAppServerPort)
 	}
 	return nil
 }

@@ -269,10 +269,6 @@ func controllerFailureReason(result DispatchResult, err error) string {
 		}
 	}
 	switch {
-	case errors.Is(err, errSharedServerCleanupReadFailed):
-		return "shared_app_server_cleanup_read_failed"
-	case errors.Is(err, errSharedServerCleanupIncomplete):
-		return "shared_app_server_cleanup_incomplete"
 	case errors.Is(err, errControllerTimeout), errors.Is(err, context.DeadlineExceeded):
 		return "controller_timeout"
 	case errors.Is(err, errSharedServerPortReserved):

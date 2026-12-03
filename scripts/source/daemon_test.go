@@ -333,53 +333,6 @@ func TestDisabledSharedBackendCleanupBacksOffAfterFailure(t *testing.T) {
 	tickAt(189*time.Second, 6)
 }
 
-func TestIncompleteSharedBackendCleanupRetriesAfterFastAttempts(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		code string
-	}{
-		{"incomplete", errSharedServerCleanupIncomplete, "shared_app_server_cleanup_incomplete"},
-		{"unreadable", errors.Join(errSharedServerCleanupIncomplete, errSharedServerCleanupReadFailed), "shared_app_server_cleanup_read_failed"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			config := isolatedConfig(t.TempDir())
-			config.SharedAppServerEnabled = false
-			runner := &cleanupRunner{fakeResumeRunner: successfulRunner(), cleanupErr: tc.err}
-			d := newTestDaemon(t, config, runner)
-			now := time.Now().UTC()
-			tickAt := func(offset time.Duration, wantCalls int, wantCode string) {
-				t.Helper()
-				if err := d.tick(context.Background(), now.Add(offset)); err != nil {
-					t.Fatal(err)
-				}
-				if runner.cleanupCalls != wantCalls {
-					t.Errorf("cleanup calls at +%v = %d, want %d", offset, runner.cleanupCalls, wantCalls)
-				}
-				status, err := os.ReadFile(filepath.Join(d.dataDir, "status.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if wantCode == "" {
-					if strings.Contains(string(status), tc.code) {
-						t.Errorf("status at +%v still includes cleanup reason %q", offset, tc.code)
-					}
-				} else if !strings.Contains(string(status), `"last_error": "`+wantCode+`"`) {
-					t.Errorf("status at +%v did not retain last_error %q", offset, wantCode)
-				}
-			}
-			tickAt(0, 1, tc.code)
-			tickAt(time.Second, 1, tc.code)
-			tickAt(2*time.Minute, 2, tc.code)
-			tickAt(3*time.Minute+time.Second, 2, tc.code)
-			tickAt(5*time.Minute, 3, tc.code)
-			runner.cleanupErr = nil
-			tickAt(14*time.Minute, 3, tc.code)
-			tickAt(16*time.Minute, 4, "")
-		})
-	}
-}
-
 func TestUrgentRequestStopsSharedBackendCleanup(t *testing.T) {
 	for _, name := range []string{"stop.signal", sharedRecoveryRequestFile} {
 		t.Run(name, func(t *testing.T) {

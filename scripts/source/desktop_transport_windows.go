@@ -361,17 +361,6 @@ const (
 // numeric MIB value, so unlike netstat output it does not depend on the UI
 // language.
 func establishedIPv4Connections() ([]transportConnection, error) {
-	table, err := readIPv4OwnerPIDTable()
-	if err != nil {
-		return nil, err
-	}
-	return parseTCPOwnerPIDTable(table)
-}
-
-func readIPv4OwnerPIDTable() ([]byte, error) {
-	if err := procGetExtendedTCPTable.Find(); err != nil {
-		return nil, err
-	}
 	size := uint32(64 * 1024)
 	for attempt := 0; attempt < 4; attempt++ {
 		buffer := make([]byte, size)
@@ -384,30 +373,22 @@ func readIPv4OwnerPIDTable() ([]byte, error) {
 		if ret != 0 {
 			return nil, fmt.Errorf("GetExtendedTcpTable: %w", windows.Errno(ret))
 		}
-		return buffer, nil
+		return parseTCPOwnerPIDTable(buffer)
 	}
 	return nil, errors.New("GetExtendedTcpTable: table kept growing")
 }
 
-func tcpOwnerPIDRows(table []byte) ([]byte, error) {
+func parseTCPOwnerPIDTable(table []byte) ([]transportConnection, error) {
 	if len(table) < 4 {
 		return nil, errors.New("TCP table is truncated")
 	}
-	count := uint64(binary.LittleEndian.Uint32(table))
-	if count > uint64((len(table)-4)/tcpRowOwnerPIDSize) {
+	count := int(binary.LittleEndian.Uint32(table))
+	if len(table) < 4+count*tcpRowOwnerPIDSize {
 		return nil, errors.New("TCP table is truncated")
 	}
-	return table[4 : 4+int(count)*tcpRowOwnerPIDSize], nil
-}
-
-func parseTCPOwnerPIDTable(table []byte) ([]transportConnection, error) {
-	rows, err := tcpOwnerPIDRows(table)
-	if err != nil {
-		return nil, err
-	}
 	var connections []transportConnection
-	for offset := 0; offset < len(rows); offset += tcpRowOwnerPIDSize {
-		row := rows[offset:]
+	for i := 0; i < count; i++ {
+		row := table[4+i*tcpRowOwnerPIDSize:]
 		if binary.LittleEndian.Uint32(row[0:]) != mibTCPStateEstablished {
 			continue
 		}
@@ -421,25 +402,4 @@ func parseTCPOwnerPIDTable(table []byte) ([]transportConnection, error) {
 		})
 	}
 	return connections, nil
-}
-
-func sharedServerOwnsListener(port, pid int) bool {
-	table, err := readIPv4OwnerPIDTable()
-	if err != nil {
-		return false
-	}
-	rows, err := tcpOwnerPIDRows(table)
-	if err != nil {
-		return false
-	}
-	for offset := 0; offset < len(rows); offset += tcpRowOwnerPIDSize {
-		row := rows[offset:]
-		const mibTCPStateListen = 2
-		if binary.LittleEndian.Uint32(row) == mibTCPStateListen &&
-			binary.BigEndian.Uint32(row[4:]) == 0x7f000001 &&
-			int(binary.BigEndian.Uint16(row[8:])) == port {
-			return int(binary.LittleEndian.Uint32(row[20:])) == pid
-		}
-	}
-	return false
 }

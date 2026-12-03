@@ -4,11 +4,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -167,58 +165,6 @@ func TestStopOwnedCancelledDuringChecksDoesNotTerminate(t *testing.T) {
 	}
 }
 
-func TestStopOwnedReportsExclusiveRecordReadFailure(t *testing.T) {
-	f := newStopFixture(t)
-	stateHandle, err := windows.CreateFile(windows.StringToUTF16Ptr(f.statePath), windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, stop := range []func(context.Context) error{f.manager.StopOwned, f.manager.CleanupIfUnused} {
-		err := stop(context.Background())
-		if !errors.Is(err, errSharedServerCleanupIncomplete) || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			t.Errorf("blocked read = %v, want incomplete with sharing violation", err)
-		}
-	}
-	_ = windows.CloseHandle(stateHandle)
-	if f.probes != 0 || f.terminated != 0 {
-		t.Fatal("unreadable state authorized a process operation")
-	}
-	if _, err := os.Stat(f.statePath); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.manager.StopOwned(context.Background()); err != nil {
-		t.Fatalf("cleanup after release: %v", err)
-	}
-	if f.terminated != 1 {
-		t.Fatalf("terminations = %d, want 1", f.terminated)
-	}
-}
-
-func TestStopOwnedReportsStateRemovalFailure(t *testing.T) {
-	f := newStopFixture(t)
-	stateHandle, err := windows.CreateFile(windows.StringToUTF16Ptr(f.statePath), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = f.manager.StopOwned(context.Background())
-	_ = windows.CloseHandle(stateHandle)
-	if !errors.Is(err, errSharedServerCleanupIncomplete) || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-		t.Fatalf("blocked deletion = %v, want incomplete with sharing violation", err)
-	}
-	if _, err := os.Stat(f.statePath); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.manager.StopOwned(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if f.terminated != 1 {
-		t.Fatalf("record removal retry repeated termination %d times", f.terminated)
-	}
-	if _, err := os.Stat(f.statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("record removal retry left the record: %v", err)
-	}
-}
-
 func TestStopOwnedFinishesTerminationOnceStarted(t *testing.T) {
 	f := newStopFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -237,70 +183,5 @@ func TestStopOwnedFinishesTerminationOnceStarted(t *testing.T) {
 	}
 	if _, err := os.Stat(f.statePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state was kept after termination: %v", err)
-	}
-}
-
-func TestDisabledCleanupRecoversLockedRecordAlongsideScanError(t *testing.T) {
-	f := newStopFixture(t)
-	config := isolatedConfig(t.TempDir())
-	config.SharedAppServerEnabled = false
-	lockedRecord, err := windows.CreateFile(windows.StringToUTF16Ptr(f.statePath), windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if lockedRecord != 0 {
-			_ = windows.CloseHandle(lockedRecord)
-		}
-	}()
-	runner := &cleanupRunner{fakeResumeRunner: successfulRunner()}
-	runner.onCleanup = func(ctx context.Context) {
-		runner.cleanupErr = f.manager.StopOwned(ctx)
-	}
-	d := newTestDaemon(t, config, runner)
-	now := time.Now().UTC()
-	const scanError = "scan synthetic sessions: scan unavailable"
-	tickAt := func(offset time.Duration) StatusSnapshot {
-		t.Helper()
-		// Inject the error at the same boundary as the session scanner in tick.
-		d.lastError = scanError
-		d.reconcileSharedBackendCleanup(context.Background(), now.Add(offset))
-		if err := d.writeStatusLocked(true, 1); err != nil {
-			t.Fatal(err)
-		}
-		data, err := os.ReadFile(filepath.Join(d.dataDir, "status.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var status StatusSnapshot
-		if err := json.Unmarshal(data, &status); err != nil {
-			t.Fatal(err)
-		}
-		return status
-	}
-	for _, offset := range []time.Duration{0, 2 * time.Minute, 5 * time.Minute} {
-		tickAt(offset)
-		if !errors.Is(runner.cleanupErr, windows.ERROR_SHARING_VIOLATION) {
-			t.Fatalf("cleanup at +%v = %v, want sharing violation", offset, runner.cleanupErr)
-		}
-	}
-	status := tickAt(6 * time.Minute)
-	if !strings.Contains(status.LastError, scanError) || !strings.Contains(status.LastError, "shared_app_server_cleanup_incomplete") {
-		t.Errorf("status should show the scan and cleanup errors: %q", status.LastError)
-	}
-	if err := windows.CloseHandle(lockedRecord); err != nil {
-		t.Fatal(err)
-	}
-	lockedRecord = 0
-	tickAt(14 * time.Minute)
-	if runner.cleanupCalls != 3 {
-		t.Errorf("cleanup retried during long backoff: calls=%d", runner.cleanupCalls)
-	}
-	status = tickAt(16 * time.Minute)
-	if _, err := os.Stat(f.statePath); !errors.Is(err, os.ErrNotExist) || runner.cleanupCalls != 4 || f.terminated != 1 {
-		t.Errorf("cleanup did not recover after unlock: calls=%d, terminations=%d, stat=%v", runner.cleanupCalls, f.terminated, err)
-	}
-	if !strings.Contains(status.LastError, scanError) || strings.Contains(status.LastError, "shared_app_server_cleanup") {
-		t.Errorf("status should retain only the scan error after recovery: %q", status.LastError)
 	}
 }

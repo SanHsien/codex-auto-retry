@@ -85,23 +85,22 @@ func (c *appServerRPCClient) Call(ctx context.Context, method string, params any
 	if c == nil || c.connection == nil {
 		return errors.New("app-server connection is unavailable")
 	}
-	if err := ctx.Err(); err != nil {
-		return &appServerCallError{Method: method, Err: err}
-	}
 	id := c.nextID.Add(1)
 	deadline := time.Now().Add(20 * time.Second)
 	if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
 		deadline = value
 	}
-	stopCancellation := c.setDeadline(ctx, deadline)
+	stopCancellation := context.AfterFunc(ctx, func() {
+		_ = c.connection.SetReadDeadline(time.Now())
+		_ = c.connection.SetWriteDeadline(time.Now())
+	})
 	defer stopCancellation()
+	_ = c.connection.SetWriteDeadline(deadline)
 	request := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 	if err := c.connection.WriteJSON(request); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
 		return &appServerCallError{Method: method, Err: err}
 	}
+	_ = c.connection.SetReadDeadline(deadline)
 	for {
 		_, data, err := c.connection.ReadMessage()
 		if err != nil {
@@ -136,30 +135,20 @@ func (c *appServerRPCClient) Call(ctx context.Context, method string, params any
 }
 
 func (c *appServerRPCClient) Notify(ctx context.Context, method string, params any) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	deadline := time.Now().Add(5 * time.Second)
 	if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
 		deadline = value
 	}
-	stopCancellation := c.setDeadline(ctx, deadline)
+	stopCancellation := context.AfterFunc(ctx, func() {
+		_ = c.connection.SetWriteDeadline(time.Now())
+	})
 	defer stopCancellation()
+	_ = c.connection.SetWriteDeadline(deadline)
 	err := c.connection.WriteJSON(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err
-}
-
-func (c *appServerRPCClient) setDeadline(ctx context.Context, deadline time.Time) func() bool {
-	_ = c.connection.SetWriteDeadline(deadline)
-	_ = c.connection.SetReadDeadline(deadline)
-	return context.AfterFunc(ctx, func() {
-		// Closing the transport interrupts both reads and writes, even if the
-		// WebSocket is about to apply its own write deadline.
-		_ = c.connection.Close()
-	})
 }
 
 func (c *appServerRPCClient) rejectServerRequest(id json.RawMessage) {
