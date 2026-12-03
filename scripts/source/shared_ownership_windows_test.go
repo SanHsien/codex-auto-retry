@@ -425,6 +425,66 @@ func TestStopOwnedJobKillsGrandchildAfterRootExits(t *testing.T) {
 	}
 }
 
+func TestStopOwnedWhenAdoptedRootExitsDuringEmptyScan(t *testing.T) {
+	manager := isolatedStartupManager(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(ctx, executable, sharedServerStartArguments(manager.Endpoint(), "")...)
+	child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_CHILD=1")
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = input.Close()
+		if child.ProcessState == nil {
+			_ = child.Wait()
+		}
+	}()
+	state := ownedStateFixture(t, manager, executable, child.Process.Pid)
+	state.StartedAt = time.Now().UTC()
+	statePath := filepath.Join(manager.dataDir, "shared-server.json")
+	if err := writeJSONAtomic(statePath, state); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotVerifiedTreeChildren
+	t.Cleanup(func() { snapshotVerifiedTreeChildren = snapshot })
+	scanned := false
+	snapshotVerifiedTreeChildren = func() (map[uint32][]uint32, error) {
+		children, err := snapshot()
+		if err != nil || scanned {
+			return children, err
+		}
+		scanned = true
+		if len(children[uint32(state.PID)]) != 0 {
+			t.Fatal("test backend unexpectedly has descendants")
+		}
+		if err := input.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := child.Wait(); err != nil {
+			t.Fatalf("test backend failed to exit on stdin EOF: %v", err)
+		}
+		return children, nil
+	}
+	if err := manager.StopOwned(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !scanned {
+		t.Fatal("cleanup did not reach descendant scan")
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state was not removed after root exited: %v", err)
+	}
+}
+
 func TestStopOwnedRescansVerifiedTree(t *testing.T) {
 	for _, unverifiable := range []bool{false, true} {
 		name := "late child"

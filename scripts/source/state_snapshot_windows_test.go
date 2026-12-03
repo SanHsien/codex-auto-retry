@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -11,10 +12,17 @@ import (
 )
 
 func TestManagementSnapshotDoesNotRereadUnchangedState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		testManagementSnapshotIdleReads(t)
+	})
+}
+
+func testManagementSnapshotIdleReads(t *testing.T) {
 	service := newManagementService(t.TempDir())
 	// A large, valid idle state makes a full read unambiguous in the process
 	// counters even when the small config and control files are still read.
-	state := `{"initialized":true}` + strings.Repeat(" ", 1<<20)
+	const header = `{"initialized":true}`
+	state := header + strings.Repeat(" ", 3_460_000-len(header))
 	if err := os.WriteFile(service.statePath, []byte(state), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -36,10 +44,85 @@ func TestManagementSnapshotDoesNotRereadUnchangedState(t *testing.T) {
 		return counters[3]
 	}
 	before := readBytes()
-	snapshot()
-	if read := readBytes() - before; read >= uint64(len(state)) {
-		t.Fatalf("unchanged state was reread: %d bytes", read)
+	var fullReadTicks []int
+	const seconds = 120
+	for tick := 1; tick <= seconds; tick++ {
+		time.Sleep(time.Second)
+		start := readBytes()
+		snapshot()
+		if readBytes()-start >= uint64(len(state)) {
+			fullReadTicks = append(fullReadTicks, tick)
+		}
 	}
+	t.Logf("synthetic idle snapshots: %.2f B/s over %d one-second ticks, full reads at %v", float64(readBytes()-before)/seconds, seconds, fullReadTicks)
+	if len(fullReadTicks) != 2 || fullReadTicks[0] != 60 || fullReadTicks[1] != 120 {
+		t.Fatalf("unchanged state full reads at %v, want [60 120]", fullReadTicks)
+	}
+}
+
+func TestManagementSnapshotRefreshesMappedRewriteWithinMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service := newManagementService(t.TempDir())
+		const first = "00000000-0000-4000-8000-000000000001"
+		const second = "00000000-0000-4000-8000-000000000002"
+		state := newRuntimeState()
+		state.Threads[first] = ThreadState{Stopped: &StoppedRetry{Reason: stopReasonUserCancelled, StoppedAt: time.Now()}}
+		if err := writeRuntimeStateAtomic(service.statePath, state); err != nil {
+			t.Fatal(err)
+		}
+		original, err := os.ReadFile(service.statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement := []byte(strings.ReplaceAll(string(original), first, second))
+		file, err := os.OpenFile(service.statePath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		identity := func() fileIdentity {
+			t.Helper()
+			value, err := readFileIdentity(file)
+			if err != nil || value.changeTime == 0 {
+				t.Fatalf("read cacheable file identity: %+v, %v", value, err)
+			}
+			return value
+		}
+		check := func(want string) {
+			t.Helper()
+			snapshot, err := service.snapshot(time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(snapshot.Retries) != 1 || snapshot.Retries[0].ThreadID != want {
+				t.Fatalf("snapshot retries = %+v, want %q", snapshot.Retries, want)
+			}
+		}
+		mapping, err := windows.CreateFileMapping(windows.Handle(file.Fd()), nil, windows.PAGE_READWRITE, 0, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(mapping)
+		before := identity()
+		check(first)
+		view, err := windows.MapViewOfFile(mapping, windows.FILE_MAP_WRITE, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.UnmapViewOfFile(view)
+		copyView := windows.NewLazySystemDLL("ntdll.dll").NewProc("RtlMoveMemory")
+		copyView.Call(view, uintptr(unsafe.Pointer(&replacement[0])), uintptr(len(replacement)))
+		if err := windows.FlushViewOfFile(view, 0); err != nil {
+			t.Fatal(err)
+		}
+		if after := identity(); after != before {
+			t.Fatalf("mapped rewrite changed identity: before=%+v after=%+v", before, after)
+		}
+		time.Sleep(59 * time.Second)
+		check(first)
+		time.Sleep(time.Second)
+		check(second)
+	})
 }
 
 func TestManagementSnapshotRefreshesChangedState(t *testing.T) {

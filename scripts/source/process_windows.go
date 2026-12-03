@@ -160,12 +160,12 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 			_ = windows.CloseHandle(child.handle)
 		}
 	}()
+	if err := requireRunningTreeRoot(root); err != nil {
+		return err
+	}
 	const maxPasses = 8
 	for pass := 0; pass < maxPasses; pass++ {
 		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := requireRunningTreeRoot(root); err != nil {
 			return err
 		}
 		children, err := snapshotVerifiedTreeChildren()
@@ -192,15 +192,23 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 				tree = append(tree, child)
 			}
 		}
+		running, err := processHandleRunning(root)
+		if err != nil {
+			return err
+		}
+		if !running {
+			// The retained root has exited and the scan found no descendants.
+			if len(tree) == 1 {
+				return nil
+			}
+			return errors.New("backend tree root has exited")
+		}
 		if pass > 0 && len(tree) == before {
 			break
 		}
 		if pass == maxPasses-1 {
 			return errors.New("backend process snapshots did not stabilize")
 		}
-	}
-	if err := requireRunningTreeRoot(root); err != nil {
-		return err
 	}
 	// Stop deepest descendants first. Keep the root available for retry when
 	// a branch cannot be verified or stopped. Once cleanup starts, the root

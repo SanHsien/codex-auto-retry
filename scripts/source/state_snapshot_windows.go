@@ -4,13 +4,17 @@ import (
 	"errors"
 	"io"
 	"os"
+	"time"
 )
+
+const stateSnapshotMaxAge = 60 * time.Second
 
 // The management service owns this cache under its mutex. Snapshots only
 // need the thread rows; retry actions still read the live state separately.
 type stateSnapshotCache struct {
-	identity fileIdentity
-	threads  map[string]ThreadState
+	identity     fileIdentity
+	threads      map[string]ThreadState
+	lastFullRead time.Time
 }
 
 func (c *stateSnapshotCache) loadThreads(path string) (map[string]ThreadState, error) {
@@ -24,7 +28,9 @@ func (c *stateSnapshotCache) loadThreads(path string) (map[string]ThreadState, e
 	}
 	before, identityErr := readFileIdentity(file)
 	canCache := identityErr == nil && before.changeTime != 0
-	if canCache && c.threads != nil && c.identity == before {
+	now := time.Now()
+	// A memory-mapped rewrite can leave all the file identity fields intact.
+	if canCache && c.threads != nil && c.identity == before && now.Sub(c.lastFullRead) < stateSnapshotMaxAge {
 		_ = file.Close()
 		return c.threads, nil
 	}
@@ -45,6 +51,7 @@ func (c *stateSnapshotCache) loadThreads(path string) (map[string]ThreadState, e
 	if canCache {
 		c.identity = before
 		c.threads = state.Threads
+		c.lastFullRead = now
 	}
 	return state.Threads, nil
 }
