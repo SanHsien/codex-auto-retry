@@ -71,8 +71,8 @@ func TestRound8UnreadableSwitchDeadline(t *testing.T) {
 		}
 		time.Sleep(time.Nanosecond)
 		for range 2 {
-			if err := checkAccountDispatchDeadline(dir); err != nil {
-				t.Fatalf("unreadable status stayed blocked after 75 seconds: %v", err)
+			if err := checkAccountDispatchDeadline(dir); !errors.Is(err, errAccountRetryLockBusy) {
+				t.Fatalf("unreadable status released dispatch at 75 seconds: %v", err)
 			}
 		}
 	})

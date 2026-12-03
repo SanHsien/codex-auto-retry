@@ -397,8 +397,10 @@ async function loadAccountSwitchStatus(refreshAtDeadline = true): Promise<void> 
     ]);
     const outcome = !refreshAtDeadline && status?.outcome === "unknown" ? "unknown_historical" : status?.outcome;
     label = outcomes.get(outcome ?? "") ?? label;
-    if (status?.reason === "switch_status_corrupt") {
-      const reason = L("切換狀態檔損毀或無法讀取", "Switch status file is corrupt or unreadable");
+    if (status?.reason === "switch_status_unreadable") {
+      label = L("無法讀取切換狀態檔，派送已暫停", "Dispatch blocked: switch status file is unreadable");
+    } else if (status?.reason === "switch_status_corrupt") {
+      const reason = L("切換狀態檔損毀", "Switch status file is corrupt");
       label = label ? label + " · " + reason : reason;
     }
     updatedAt = status?.updated_at;

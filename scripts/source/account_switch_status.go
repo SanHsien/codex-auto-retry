@@ -21,6 +21,7 @@ type accountSwitchStatus struct {
 
 const (
 	accountSwitchStatusCorrupt       = "switch_status_corrupt"
+	accountSwitchStatusUnreadable    = "switch_status_unreadable"
 	accountSwitchStatusUnknownReason = "switch_status_unknown_reason"
 )
 
@@ -46,7 +47,7 @@ func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
 	return status
 }
 
-// An error identifies a record that needs quarantine. Keep any saved deadline.
+// Only a fully read damaged record can be quarantined. Keep any saved deadline.
 func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRecoveryMetadata, error) {
 	var metadata accountSwitchRecoveryMetadata
 	file, err := os.Open(path)
@@ -54,14 +55,13 @@ func loadAccountSwitchStatus(path string) (accountSwitchStatus, accountSwitchRec
 		return accountSwitchStatus{Outcome: "none"}, metadata, nil
 	}
 	if err != nil {
-		info, _ := os.Stat(path)
-		return corruptAccountSwitchStatus(nil, info, err)
+		return accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusUnreadable}, metadata, err
 	}
 	defer file.Close()
 	info, _ := file.Stat()
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return corruptAccountSwitchStatus(nil, info, err)
+		return accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusUnreadable}, metadata, err
 	}
 
 	var status accountSwitchStatus
@@ -98,9 +98,7 @@ func corruptAccountSwitchStatus(data []byte, info os.FileInfo, err error) (accou
 		size, modifiedAt := info.Size(), info.ModTime().UTC()
 		metadata.Size, metadata.ModifiedAt = &size, &modifiedAt
 	}
-	if data != nil {
-		metadata.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
-	}
+	metadata.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
 	status := accountSwitchStatus{Outcome: "unknown", Reason: accountSwitchStatusCorrupt}
 	readAccountSwitchTimestamps(data, &status)
 	return status, metadata, err
@@ -155,12 +153,12 @@ func archiveAccountSwitchStatus(path string, metadata accountSwitchRecoveryMetad
 }
 
 func logAccountSwitchStatusRecovery(dataDir string, archiveErr, writeErr error) {
-	message := "account switch status corrupt or unreadable; recovery metadata saved"
+	message := "account switch status corrupt; recovery metadata saved"
 	switch {
 	case writeErr != nil:
-		message = "account switch status corrupt or unreadable; status write failed, deadline retained in memory"
+		message = "account switch status corrupt; status write failed, deadline retained in memory"
 	case archiveErr != nil:
-		message = "account switch status corrupt or unreadable; status repaired, recovery metadata write failed"
+		message = "account switch status corrupt; status repaired, recovery metadata write failed"
 	}
 	logger, logErr := newSafeLogger(filepath.Join(dataDir, "logs", "account-switch.log"))
 	if logErr != nil {
@@ -172,9 +170,12 @@ func logAccountSwitchStatusRecovery(dataDir string, archiveErr, writeErr error) 
 }
 
 func (status accountSwitchStatus) label(language string) string {
+	if status.Reason == accountSwitchStatusUnreadable {
+		return text(language, "無法讀取切換狀態檔，派送已暫停", "Dispatch blocked: switch status file is unreadable")
+	}
 	label := status.outcomeLabel(language)
 	if status.Reason == accountSwitchStatusCorrupt {
-		label += " · " + text(language, "切換狀態檔損毀或無法讀取", "Switch status file is corrupt or unreadable")
+		label += " · " + text(language, "切換狀態檔損毀", "Switch status file is corrupt")
 	}
 	return label
 }
