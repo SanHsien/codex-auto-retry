@@ -141,10 +141,7 @@ type treeProcess struct {
 }
 
 // Retained handles keep the verified parent identities stable across snapshots.
-func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) (result error) {
 	pid, err := windows.GetProcessId(root)
 	if err != nil {
 		return err
@@ -159,6 +156,19 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 		for _, child := range tree[1:] {
 			_ = windows.CloseHandle(child.handle)
 		}
+	}()
+	defer func() {
+		if result == nil {
+			return
+		}
+		// A scan or termination can fail while processes are exiting. The
+		// record can be removed once every retained handle has signaled exit.
+		for _, process := range tree {
+			if err := waitForProcessExit(ctx, process.handle); err != nil {
+				return
+			}
+		}
+		result = nil
 	}()
 	const maxPasses = 8
 	for pass := 0; pass < maxPasses; pass++ {
@@ -188,17 +198,6 @@ func terminateVerifiedProcessTree(ctx context.Context, root windows.Handle) erro
 				parents[childPID] = tree[i].pid
 				tree = append(tree, child)
 			}
-		}
-		running, err := processHandleRunning(root)
-		if err != nil {
-			return err
-		}
-		if !running {
-			// The retained root has exited and the scan found no descendants.
-			if len(tree) == 1 {
-				return nil
-			}
-			return errors.New("backend tree root has exited")
 		}
 		if pass > 0 && len(tree) == before {
 			break
@@ -280,6 +279,8 @@ func processCreatedAt(handle windows.Handle) (int64, error) {
 	return created.Nanoseconds(), nil
 }
 
+var terminateTreeProcess = windows.TerminateProcess
+
 func terminateProcessHandle(ctx context.Context, handle windows.Handle) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -288,7 +289,7 @@ func terminateProcessHandle(ctx context.Context, handle windows.Handle) error {
 	if err != nil || !running {
 		return err
 	}
-	terminateErr := windows.TerminateProcess(handle, 1)
+	terminateErr := terminateTreeProcess(handle, 1)
 	if terminateErr != nil && !errors.Is(terminateErr, windows.ERROR_ACCESS_DENIED) {
 		return terminateErr
 	}
@@ -302,7 +303,8 @@ func terminateProcessHandle(ctx context.Context, handle windows.Handle) error {
 
 func waitForProcessExit(ctx context.Context, handle windows.Handle) error {
 	deadline, _ := ctx.Deadline() // Cleanup and migration bound the tree wait.
-	waitMillis := max(time.Until(deadline).Milliseconds(), 0)
+	remaining := max(time.Until(deadline), 0)
+	waitMillis := (remaining + time.Millisecond - 1) / time.Millisecond
 	result, err := windows.WaitForSingleObject(handle, uint32(waitMillis))
 	if err != nil {
 		return err

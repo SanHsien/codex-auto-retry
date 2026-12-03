@@ -93,6 +93,9 @@ func runSharedOwnershipChild() {
 		}
 		fmt.Fprintln(os.Stdout, child.Process.Pid)
 		_ = child.Wait()
+		if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_KEEP_ROOT") == "1" {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+		}
 		return
 	}
 	_, _ = os.Stdout.WriteString("ready\n")
@@ -506,6 +509,158 @@ func testStopOwnedWhenAdoptedRootExits(t *testing.T, beforeSnapshot bool) {
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state was not removed after root exited: %v", err)
+	}
+}
+
+func TestStopOwnedAdoptedTreeExitMatrix(t *testing.T) {
+	rows := []struct {
+		name       string
+		rootExits  bool
+		child      bool
+		childExits bool
+		wantClean  bool
+	}{
+		{"root-alive/no-descendant", false, false, false, false},
+		{"root-alive/all-descendants-exited", false, true, true, false},
+		{"root-alive/one-descendant-alive", false, true, false, false},
+		{"root-exited/no-descendant", true, false, false, true},
+		{"root-exited/all-descendants-exited", true, true, true, true},
+		{"root-exited/one-descendant-alive", true, true, false, false},
+	}
+	for _, phase := range []string{"before-first-snapshot", "during-scan", "after-scan"} {
+		for _, row := range rows {
+			t.Run(phase+"/"+row.name, func(t *testing.T) {
+				var descendant *windows.Handle
+				var childHandle windows.Handle
+				if row.child {
+					descendant = &childHandle
+				}
+				testAdoptedTreeExit(t, phase, row.rootExits, descendant, row.childExits, row.wantClean)
+			})
+		}
+	}
+}
+
+func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant *windows.Handle, childExits, wantClean bool) {
+	t.Helper()
+	manager := isolatedStartupManager(t)
+	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_KEEP_ROOT", "1")
+	ctx, backend := startSharedOwnershipChild(t, manager.Endpoint(), descendant)
+	state := ownedStateFixture(t, manager, backend.Executable, backend.PID)
+	state.StartedAt = backend.StartedAt
+	statePath := filepath.Join(manager.dataDir, "shared-server.json")
+	if err := writeJSONAtomic(statePath, state); err != nil {
+		t.Fatal(err)
+	}
+	const access = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.PROCESS_TERMINATE | windows.SYNCHRONIZE
+	rootPID := uint32(backend.PID)
+	root, err := windows.OpenProcess(access, false, rootPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(root)
+	children := make(map[uint32][]uint32)
+	var child windows.Handle
+	var childPID uint32
+	if descendant != nil {
+		// Keep our own handles open so a snapshot entry still names the same
+		// process object if either process has exited before it is opened.
+		actual, err := snapshotProcessChildren()
+		if err != nil || len(actual[rootPID]) != 1 {
+			t.Fatalf("fixture descendant snapshot = %v, %v", actual[rootPID], err)
+		}
+		childPID = actual[rootPID][0]
+		child, err = windows.OpenProcess(access, false, childPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(child)
+	}
+	exit := func(handle windows.Handle) {
+		t.Helper()
+		if err := windows.TerminateProcess(handle, 1); err != nil {
+			t.Fatal(err)
+		}
+		if status, err := windows.WaitForSingleObject(handle, 5000); err != nil || status != windows.WAIT_OBJECT_0 {
+			t.Fatalf("fixture exit = %d, %v", status, err)
+		}
+	}
+	transitioned := false
+	transition := func() {
+		transitioned = true
+		if rootExits {
+			exit(root)
+		}
+		if childExits {
+			exit(child)
+		}
+	}
+	snapshot, terminate, stop := snapshotVerifiedTreeChildren, terminateTreeProcess, stopOwnedTerminate
+	defer func() {
+		snapshotVerifiedTreeChildren, terminateTreeProcess, stopOwnedTerminate = snapshot, terminate, stop
+	}()
+	passes := 0
+	snapshotVerifiedTreeChildren = func() (map[uint32][]uint32, error) {
+		passes++
+		if child != 0 && passes == 1 {
+			children[rootPID] = []uint32{childPID}
+		}
+		if passes == 2 {
+			// The first pass retained the child, even though it disappears
+			// from subsequent snapshots after exit.
+			delete(children, rootPID)
+			if phase == "during-scan" {
+				transition()
+			}
+		}
+		return children, nil
+	}
+	terminateTreeProcess = func(handle windows.Handle, _ uint32) error {
+		pid, err := windows.GetProcessId(handle)
+		if err != nil || (pid != rootPID && pid != childPID) {
+			t.Fatalf("termination attempted on unexpected process %d: %v", pid, err)
+		}
+		if phase == "after-scan" && !transitioned {
+			if passes < 2 {
+				t.Fatal("termination started before the rescan")
+			}
+			transition()
+		}
+		// Simulate termination being denied. Only the scheduled exits will
+		// signal their handles, so the other rows must reach the deadline.
+		return windows.ERROR_ACCESS_DENIED
+	}
+	var deadline time.Time
+	stopOwnedTerminate = func(ctx context.Context, root windows.Handle) error {
+		if phase == "before-first-snapshot" {
+			transition()
+		}
+		ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		defer cancel()
+		deadline, _ = ctx.Deadline()
+		return stop(ctx, root)
+	}
+
+	err = manager.StopOwned(ctx)
+	_, statErr := os.Stat(statePath)
+	if wantClean {
+		if err != nil || !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("cleanup = %v, record = %v, want success and record removal", err, statErr)
+		}
+	} else if err == nil || statErr != nil || time.Until(deadline) > time.Millisecond {
+		t.Fatalf("cleanup = %v, record = %v, deadline remaining = %s; want failure at deadline and retained record",
+			err, statErr, time.Until(deadline))
+	}
+	if !transitioned || passes == 0 {
+		t.Fatal("cleanup did not exercise the scheduled transition and scan")
+	}
+	if running, err := processHandleRunning(root); err != nil || running == rootExits {
+		t.Fatalf("root running = %v, %v, want %v", running, err, !rootExits)
+	}
+	if child != 0 {
+		if running, err := processHandleRunning(child); err != nil || running == childExits {
+			t.Fatalf("descendant running = %v, %v, want %v", running, err, !childExits)
+		}
 	}
 }
 
