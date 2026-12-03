@@ -14,7 +14,7 @@ import (
 type accountSwitchHooks struct {
 	owned   func(context.Context, Config, bool) (func(net.Conn) error, error)
 	confirm func(context.Context, string) (bool, error)
-	open    func(string) error
+	open    func(context.Context, string) error
 	timeout time.Duration
 }
 
@@ -40,7 +40,7 @@ func defaultAccountSwitchHooks(dataDir string) accountSwitchHooks {
 			}, nil
 		},
 		confirm: confirmAccountSwitch,
-		open:    openAccountAuthURL,
+		open:    startAccountAuthBrowser,
 	}
 }
 
@@ -184,9 +184,6 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 		return fail("??????????????", "Cannot revalidate shared backend ownership; not switched")
 	}
 	verify := func(conn net.Conn) error {
-		if validateList != nil && !validateList(list) {
-			return errAccountTargetExpired
-		}
 		for _, verify := range []func(net.Conn) error{approvedBackend, freshBackend} {
 			if verify != nil {
 				if err := verify(conn); err != nil {
@@ -194,7 +191,7 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 				}
 			}
 		}
-		return callCtx.Err()
+		return nil
 	}
 
 	retryLock, err := acquireAccountRetryLock(m.dataDir, true)
@@ -205,19 +202,26 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 	if err := m.accountRetriesIdle(); err != nil {
 		return AccountSessionSwitchResult{}, err
 	}
-	recorded := false
+	var attempt accountSwitchStatus
 	result, err := switchAccountSessionRPC(ctx, endpoint, target.SessionID, target.AccountID, accountSwitchRPCOptions{
 		open: m.accountHooks.open, verify: verify, prepare: callCtx, timeout: m.accountHooks.timeout,
 		check: func(client *appServerRPCClient) error {
 			return checkApprovedAccountTarget(callCtx, client, *target, validateList)
 		},
-		record: func() error {
-			err := m.saveAccountSwitchStatus("unknown")
-			recorded = err == nil
-			return err
+		record: func(deadline time.Time) error {
+			if validateList != nil && !validateList(list) {
+				return errAccountTargetExpired
+			}
+			now := time.Now().UTC()
+			pending := accountSwitchStatus{Outcome: "unknown", UpdatedAt: &now, Deadline: &deadline}
+			if err := writeJSONAtomic(m.accountSwitchStatusPath(), pending); err != nil {
+				return err
+			}
+			attempt = pending
+			return nil
 		},
 	})
-	if recorded {
+	if attempt.UpdatedAt != nil {
 		outcome := "unknown"
 		switch {
 		case errors.Is(err, errAccountSwitchNotSent):
@@ -226,12 +230,13 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 			outcome = "login_cancelled"
 		case errors.Is(err, errAccountLoginFailed):
 			outcome = "login_failed"
-		case errors.Is(err, errAccountLoginTimedOut):
-			outcome = "login_timed_out"
 		case err == nil && result.Switched:
 			outcome = "switched"
 		}
-		if saveErr := m.saveAccountSwitchStatus(outcome); saveErr != nil {
+		if outcome != "unknown" {
+			attempt.Outcome, attempt.Deadline = outcome, nil
+		}
+		if saveErr := writeJSONAtomic(m.accountSwitchStatusPath(), attempt); saveErr != nil {
 			return fail("??????????? Codex ??", "Could not save switch outcome; check in Codex")
 		}
 	}

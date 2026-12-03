@@ -238,6 +238,7 @@ func TestSwitchAbandonedLoginCancellation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, _ := isolatedAccountService(t)
 			var switches, cancels atomic.Int32
+			m.accountHooks.timeout = time.Second
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			endpoint := startMockAccountAppServer(t, func(method string, params map[string]any) (any, *struct {
@@ -304,7 +305,7 @@ func TestSwitchAbandonedLoginCancellation(t *testing.T) {
 			cfg.SharedAppServerPort, _ = strconv.Atoi(strings.TrimPrefix(endpoint, "ws://127.0.0.1:"))
 			_ = writeJSONAtomic(m.configPath, cfg)
 			opens := 0
-			m.accountHooks.open = func(string) error {
+			m.accountHooks.open = func(context.Context, string) error {
 				opens++
 				if name == "open_failure" || name == "cancel_failed" {
 					return errors.New("secret-oauth")

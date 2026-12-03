@@ -175,6 +175,7 @@ func TestRound3DisconnectedOutcomeCanBeQueried(t *testing.T) {
 			return accountTestDisconnect{}, nil
 		}
 	})
+	m.accountHooks.timeout = 500 * time.Millisecond
 	if _, err := m.switchAccountSession(context.Background(), "user-1", "acct-biz"); !errors.Is(err, errAccountSwitchUnconfirmed) {
 		t.Fatalf("unexpected switch outcome: %v", err)
 	}

@@ -47,7 +47,7 @@ func TestRound4BrowserHandoffBlocksDispatch(t *testing.T) {
 			return nil, nil
 		}
 	})
-	m.accountHooks.open = func(string) error { close(browserOpened); return nil }
+	m.accountHooks.open = func(context.Context, string) error { close(browserOpened); return nil }
 	result := make(chan error, 1)
 	go func() {
 		_, err := m.switchAccountSession(ctx, "user-1", "acct-biz")
@@ -90,15 +90,13 @@ func TestRound4BrowserHandoffBlocksDispatch(t *testing.T) {
 }
 
 func TestRound4HungBrowserLauncherReleasesLocks(t *testing.T) {
-	block := make(chan struct{})
-	defer close(block)
 	started := make(chan struct{})
 	m := round4CancelFixture(t)
 	m.accountHooks.timeout = 400 * time.Millisecond
-	m.accountHooks.open = func(string) error {
+	m.accountHooks.open = func(ctx context.Context, _ string) error {
 		close(started)
-		<-block
-		return nil
+		<-ctx.Done()
+		return ctx.Err()
 	}
 	result := make(chan error, 1)
 	go func() {
@@ -139,8 +137,8 @@ func TestRound4BrowserTerminalResultsReleaseDispatch(t *testing.T) {
 		{"failed", "login_failed", errAccountLoginFailed, func(conn *websocket.Conn) {
 			writeMockLoginCompletion(conn, "test-login", false)
 		}},
-		{"timed out", "login_timed_out", errAccountLoginTimedOut, func(*websocket.Conn) {}},
-		{"backend disconnected", "login_timed_out", errAccountLoginTimedOut, func(conn *websocket.Conn) {
+		{"timed out", "unknown_historical", errAccountSwitchUnconfirmed, func(*websocket.Conn) {}},
+		{"backend disconnected", "unknown_historical", errAccountSwitchUnconfirmed, func(conn *websocket.Conn) {
 			_ = conn.Close()
 		}},
 	} {
@@ -153,18 +151,20 @@ func TestRound4BrowserTerminalResultsReleaseDispatch(t *testing.T) {
 					return map[string]any{"data": []string{}}, nil
 				case "accountSession/switch":
 					return accountTestLogin{id: "test-login", after: tc.event}, nil
+				case "account/login/cancel":
+					return map[string]string{"status": "canceled"}, nil
 				}
 				t.Errorf("unexpected method %s", method)
 				return nil, nil
 			})
 			m.accountHooks.timeout = 400 * time.Millisecond
-			m.accountHooks.open = func(string) error { return nil }
+			m.accountHooks.open = func(context.Context, string) error { return nil }
 			started := time.Now()
 			_, err := m.switchAccountSession(context.Background(), "user-1", "acct-biz")
 			if !errors.Is(err, tc.terminal) || m.readAccountSwitchStatus().Outcome != tc.outcome {
 				t.Fatalf("wrong terminal result: %v, status %+v", err, m.readAccountSwitchStatus())
 			}
-			if tc.terminal == errAccountLoginTimedOut && time.Since(started) < m.accountHooks.timeout {
+			if tc.terminal == errAccountSwitchUnconfirmed && time.Since(started) < m.accountHooks.timeout {
 				t.Fatal("released dispatch before the login window expired")
 			}
 			lock, err := acquireAccountRetryLock(m.dataDir, false)
@@ -196,7 +196,7 @@ func round4CancelFixture(t *testing.T) *managementService {
 
 func TestRound4CancellationPersists(t *testing.T) {
 	m := round4CancelFixture(t)
-	m.accountHooks.open = func(string) error { return errors.New("mock browser failure") }
+	m.accountHooks.open = func(context.Context, string) error { return errors.New("mock browser failure") }
 	if _, err := m.switchAccountSession(context.Background(), "user-1", "acct-biz"); err == nil {
 		t.Fatal("canceled switch succeeded")
 	}
@@ -283,7 +283,8 @@ func TestRound4StaleUnknownIsHistorical(t *testing.T) {
 	if !strings.Contains(status.label("en"), "Previous") {
 		t.Fatalf("historical outcome has an unexpected label: %s", status.label("en"))
 	}
-	if err := m.saveAccountSwitchStatus("unknown"); err != nil {
+	now := time.Now().UTC()
+	if err := writeJSONAtomic(m.accountSwitchStatusPath(), accountSwitchStatus{Outcome: "unknown", UpdatedAt: &now}); err != nil {
 		t.Fatal(err)
 	}
 	if status := m.readAccountSwitchStatus(); status.Outcome != "unknown" {

@@ -126,6 +126,7 @@ type AccountSessionSwitchResult = {
 type AccountSwitchStatus = {
   outcome: string;
   updated_at?: string;
+  deadline?: string;
 };
 
 const iconSet = { Activity, Clock, Play, RefreshCw, RotateCcw, Save, Trash2, X };
@@ -369,13 +370,19 @@ async function loadAccountSessions(showError: boolean): Promise<void> {
   }
 }
 
-async function loadAccountSwitchStatus(): Promise<void> {
+let switchStatusRequest = 0;
+let switchStatusTimer: number | undefined;
+
+async function loadAccountSwitchStatus(refreshAtDeadline = true): Promise<void> {
   if (!app) return;
+  const request = ++switchStatusRequest;
+  window.clearTimeout(switchStatusTimer);
   let label = L("無法讀取上次切換結果", "Last switch outcome unavailable");
   let updatedAt: string | undefined;
   try {
     const result = (await app.callServerTool({ name: "get_account_switch_status", arguments: {} })) as ToolResult;
     const status = result.isError ? undefined : result.structuredContent as Partial<AccountSwitchStatus> | undefined;
+    if (request !== switchStatusRequest) return;
     const outcomes = new Map<string, string>([
       ["none", ""],
       ["unknown_historical", L("先前的切換結果未確認", "Previous switch outcome was unconfirmed")],
@@ -389,9 +396,16 @@ async function loadAccountSwitchStatus(): Promise<void> {
     ]);
     label = outcomes.get(status?.outcome ?? "") ?? label;
     updatedAt = status?.updated_at;
+    if (refreshAtDeadline && status?.outcome === "unknown" && status.deadline) {
+      const remaining = Date.parse(status.deadline) - Date.now();
+      if (Number.isFinite(remaining)) {
+        switchStatusTimer = window.setTimeout(() => void loadAccountSwitchStatus(false), Math.max(0, remaining) + 50);
+      }
+    }
   } catch {
     // A later refresh can recover the persisted outcome.
   }
+  if (request !== switchStatusRequest) return;
   const timestamp = updatedAt ? new Date(updatedAt).toLocaleString(document.documentElement.lang) : "";
   elements.accountSwitchStatus.textContent = label && timestamp ? label + " (" + timestamp + ")" : label;
 }
@@ -1084,7 +1098,7 @@ function showNotice(message: string, isError: boolean): void {
 }
 
 elements.refreshButton.addEventListener("click", () => {
-  void callTool("get_auto_retry_status").then(loadAccountSwitchStatus);
+  void callTool("get_auto_retry_status").then(() => loadAccountSwitchStatus());
 });
 elements.rescanButton.addEventListener("click", () => {
   void callTool("rescan_interrupted_tasks");
@@ -1146,7 +1160,7 @@ if (new URLSearchParams(window.location.search).has("preview")) {
     .then(() => {
       const context = app?.getHostContext();
       if (context) handleHostContext(context);
-      return callTool("get_auto_retry_status").then(loadAccountSwitchStatus);
+      return callTool("get_auto_retry_status").then(() => loadAccountSwitchStatus());
     })
     .catch((error) => showNotice(error instanceof Error ? error.message : L("連線失敗", "Connection failed"), true));
 }

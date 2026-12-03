@@ -1,21 +1,23 @@
 # 帳號切換安全邊界 / Account switch security boundaries
 
-R-25 第四輪。真實主機驗收待完成。 / R-25 round four. Live host acceptance is pending.
+R-25 第五輪。真實主機驗收待完成。 / R-25 round five. Live host acceptance is pending.
 
 ```text
 Tray popup selection / Panel through MCP
   -> Windows IDOK on the interactive desktop
   -> Exclusive retry coordination lock
   -> Same backend and target + retry queue + loaded thread status
-  -> Persist unknown -> send once -> immediate outcome or browser handoff
-  -> Match login completion or reach timeout -> persist outcome -> release lock
+  -> Persist unknown + deadline -> send once
+     |-- Known outcome -> persist outcome -> release lock
+     `-- Unconfirmed -> bounded cancellation if possible -> deadline -> release
+                            Holder exits -> next daemon honors saved deadline
 ```
 
 ## 確認與後端 / Confirmation and backend
 
 - 系統匣只分派原生 `TrackPopupMenu` 的回傳值，使用 `TPM_RETURNCMD | TPM_NONOTIFY`。視窗程式不處理 `WM_COMMAND`。面板工具與系統匣使用同一個 Windows 確認，預設取消，僅 `IDOK` 放行。確認限 30 秒，遭拒、逾時或取消後共用 60 秒冷卻。 / The tray dispatches the native `TrackPopupMenu` return value with `TPM_RETURNCMD | TPM_NONOTIFY`. Its window procedure ignores `WM_COMMAND`. Panel and tray use the same 30-second Windows confirmation on the interactive desktop. Cancel is the default, with a shared 60-second cooldown after denial, cancellation, or timeout. Only `IDOK` approves.
 - 確認繫結初次清單的 PID、Windows 精確建立時間與目標。送出時核對程序映像、可執行檔雜湊、命令列、監聽及已連線 socket 的程序身分，並重新取得同一目標。沒有精確建立時間的舊後端記錄無法授權切換。 / Approval binds the PID, exact Windows creation time, and target from the initial list. The switcher verifies the executable image and hash, command line, listener, and connected socket ownership and rereads the target. Older backend records require a managed backend restart to obtain exact creation time.
-- 送出前先取得與重試排程、指令佇列及派送共用的跨程序鎖，持有至切換與登入結果寫入完成。另查詢已載入的 thread 狀態，活動中、未知或查詢失敗均拒絕送出。 / A cross-process lock coordinates the retry scheduler, queue, sender, and switcher through the terminal switch or sign-in outcome write. The switcher reads the status of loaded threads and refuses to send on active, unknown, or unreadable status.
+- 送出前先取得與重試排程、指令佇列及派送共用的跨程序鎖。另查詢已載入的 thread 狀態，活動中、未知或查詢失敗均拒絕送出。 / Before sending, the switcher takes the cross-process lock shared by the retry scheduler, queue, and sender. It reads the status of loaded threads and refuses to send on active, unknown, or unreadable status.
 
 ## MCP 可見資料 / MCP data
 
@@ -24,8 +26,8 @@ Tray popup selection / Panel through MCP
 
 ## 斷線與結果 / Disconnects and outcomes
 
-- 送出前先同步暫存檔，再以 Windows `MoveFileExW` 搭配 `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` 同目錄替換紀錄。資料只有結果碼與時間。先記為 `unknown`，即使 MCP 斷線也等候終局結果。若最終寫入失敗，仍可查到初始紀錄。75 秒後，未更新的 `unknown` 顯示為帶原始時間的歷史結果。 / Before sending, the switcher syncs a temporary file and replaces the status in the same directory with `MoveFileExW` and `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`. The record holds only an outcome code and timestamp. It starts as `unknown` and is updated even if MCP disconnects. If the final write fails, the initial record remains. After 75 seconds an unchanged `unknown` is shown as a historical result with its original timestamp.
-- 只開啟 `https://auth.openai.com` 的預設埠。瀏覽器啟動最多等五秒。無法交接時若有登入 ID，會呼叫 `account/login/cancel`，最多等五秒，收到 `canceled` 才記為取消。若啟動逾時且無法確認取消，維持派送封鎖到整體時限。成功交接後等待同一登入 ID 的 `account/login/completed`。RPC 和瀏覽器登入共用 75 秒時限。逾時結果請回 Codex 確認。 / Only the default port on `https://auth.openai.com` is opened. Browser launch has a five-second timeout. If handoff fails and a login ID is available, cancellation has a five-second timeout and only `canceled` confirms it. If launch times out and cancellation cannot be confirmed, dispatch stays blocked until the overall deadline. After handoff, the switcher waits for `account/login/completed` with the same login ID. The switch RPC and browser sign-in share a 75-second window. Check Codex for the result after a timeout.
+- 送出前先同步暫存檔，再以 Windows `MoveFileExW` 搭配 `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` 同目錄保存 `unknown`、嘗試時間與 75 秒期限。重試與指令佇列維持封鎖，直到完成、取消或失敗結果已保存，或原期限到期。即使失去 MCP 連線、切換回覆或登入通知，期限也不變。持鎖程序退出後，新守護程式與佇列仍讀取並遵守原期限。若最終寫入失敗，初始紀錄仍有效。到期後面板會重新查詢，`unknown` 以原嘗試時間顯示為歷史結果。 / Before sending, the switcher syncs a temporary file and uses `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` to save `unknown`, the attempt time, and the 75-second deadline in the same directory. Retries and the command queue stay blocked until completion, cancellation, or failure is saved, or the original deadline expires. Losing the MCP connection, switch reply, or sign-in notification preserves the deadline. A new daemon and queue writers still check that deadline after the lock holder exits. If the final write fails, the initial record still applies. At expiration the panel refreshes, and an `unknown` outcome is shown as historical with the original attempt time.
+- 瀏覽器交接只接受 `https://auth.openai.com` 的預設埠。helper 在 Windows Job 中執行，最多等五秒，逾時或父程序退出會終止 helper。已交給系統瀏覽器的開啟要求可能已生效。交接失敗時立即嘗試取消已知的登入，只有 `canceled` 才確認取消，`notFound` 維持未確認。交接成功後等待相同登入 ID 的 `account/login/completed`。最後五秒用於向可再次驗證的原後端取消已知的登入，所有等待與取消共用原期限。走到期限時，先保留 `unknown` 再解除封鎖。登入 ID 只留在程序記憶體，若回覆遺失或持鎖程序退出，請在 Codex 檢查或取消登入。 / Browser handoff accepts only the default port on `https://auth.openai.com`. The helper runs in a Windows job for at most five seconds and is terminated on timeout or parent exit. A launch already handed to the system browser may have taken effect. On handoff failure, the switcher immediately tries to cancel a known sign-in. Only `canceled` confirms cancellation, and `notFound` leaves it unconfirmed. After handoff it waits for `account/login/completed` with the same login ID. The final five seconds allow cancellation of a known sign-in after verifying the original backend again. Waiting and cancellation share the original deadline. At expiration, dispatch resumes with `unknown` persisted. The login ID stays in process memory. If the reply is lost or the lock holder exits, check or cancel the sign-in in Codex.
 
 ## 剩餘邊界 / Remaining boundaries
 

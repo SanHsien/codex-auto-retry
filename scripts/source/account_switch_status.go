@@ -10,15 +10,15 @@ import (
 type accountSwitchStatus struct {
 	Outcome   string     `json:"outcome"`
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	Deadline  *time.Time `json:"deadline,omitempty"`
 }
 
 func (m *managementService) accountSwitchStatusPath() string {
-	return filepath.Join(m.dataDir, "account-switch-status.json")
+	return accountSwitchStatusPath(m.dataDir)
 }
 
-func (m *managementService) saveAccountSwitchStatus(outcome string) error {
-	now := time.Now().UTC()
-	return writeJSONAtomic(m.accountSwitchStatusPath(), accountSwitchStatus{Outcome: outcome, UpdatedAt: &now})
+func accountSwitchStatusPath(dataDir string) string {
+	return filepath.Join(dataDir, "account-switch-status.json")
 }
 
 func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
@@ -30,7 +30,12 @@ func (m *managementService) readAccountSwitchStatus() accountSwitchStatus {
 	if err == nil && json.Unmarshal(data, &status) == nil && status.UpdatedAt != nil {
 		switch status.Outcome {
 		case "unknown":
-			if time.Since(*status.UpdatedAt) >= accountSwitchRPCTimeout {
+			deadline := status.UpdatedAt.Add(accountSwitchRPCTimeout)
+			if status.Deadline != nil {
+				deadline = *status.Deadline
+			}
+			status.Deadline = &deadline
+			if !time.Now().Before(deadline) {
 				status.Outcome = "unknown_historical"
 			}
 			return status

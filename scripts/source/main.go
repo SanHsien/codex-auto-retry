@@ -89,6 +89,12 @@ const (
 
 func main() {
 	arguments := os.Args[1:]
+	if len(arguments) == 1 && arguments[0] == accountBrowserHelperMode {
+		if !runAccountBrowserHelper() {
+			os.Exit(1)
+		}
+		return
+	}
 	mode := "run"
 	if len(arguments) > 0 && (arguments[0] == "run" || arguments[0] == "supervise" || arguments[0] == "mcp" || arguments[0] == "save-settings" || arguments[0] == "control") {
 		mode = arguments[0]

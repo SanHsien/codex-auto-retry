@@ -3,10 +3,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -62,5 +64,29 @@ func acquireAccountRetryLock(dataDir string, exclusive bool) (*os.File, error) {
 		_ = file.Close()
 		return nil, err
 	}
+	// Read under the OS lock so a new switch cannot race this check. The
+	// persisted deadline still applies if the previous holder was killed.
+	if err := checkAccountDispatchDeadline(dataDir); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
 	return file, nil
+}
+
+func checkAccountDispatchDeadline(dataDir string) error {
+	data, err := os.ReadFile(accountSwitchStatusPath(dataDir))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var status accountSwitchStatus
+	if err := json.Unmarshal(data, &status); err != nil {
+		return err
+	}
+	if status.Outcome == "unknown" && status.Deadline != nil && time.Now().Before(*status.Deadline) {
+		return errAccountRetryLockBusy
+	}
+	return nil
 }

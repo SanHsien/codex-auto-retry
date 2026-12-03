@@ -60,6 +60,18 @@ def test_readme_pair_cross_links_and_names_the_fork() -> None:
     assert "MIT" in zh
 
 
+def test_account_switch_docs_describe_the_persisted_dispatch_deadline() -> None:
+    for name, deadline, restart in (
+        ("README.md", "75 秒期限", "持鎖程序退出"),
+        ("README.en.md", "75-second deadline", "holder exits"),
+        ("CHANGELOG.md", "75 秒期限", "持鎖程序退出"),
+        ("CHANGELOG.en.md", "75-second deadline", "process holding the lock"),
+        ("docs/ACCOUNT_SWITCH_SECURITY.md", "75 秒期限", "持鎖程序退出"),
+    ):
+        lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+        assert any(deadline in line and restart in line and "`unknown`" in line for line in lines), name
+
+
 def test_release_payload_entries_exist() -> None:
     script = (ROOT / "scripts" / "build-release.ps1").read_text(encoding="utf-8")
     match = re.search(r"foreach \(\$entry in @\(([^)]*)\)\)", script)

@@ -193,6 +193,8 @@ Built with vanilla TypeScript and embedded into the Go MCP binary via Go `embed`
 
 Enable shared backend mode and select a target from the tray or embedded panel. Both require OK on the interactive Windows desktop. Cancel is the default, and the request expires after 30 seconds. The tray loads in the background. The panel shows account and workspace ordinals.
 
+Retries and the command queue stay blocked until completion, cancellation, or failure is saved, or the 75-second deadline recorded before sending expires. A lost switch reply or sign-in notification follows the same deadline. The final five seconds allow cancellation of a known sign-in on the verified original backend, and the saved outcome remains `unknown` before dispatch resumes. A new daemon honors the original deadline if the holder exits. The login ID stays in memory. If it is unavailable, check or cancel the sign-in in Codex.
+
 Before sending, the switcher rechecks the approved backend process and target, active Codex work, retry state, and queued commands. It sends the request once. The panel and tray can show the latest recorded result. Check in Codex if the result is unknown or browser sign-in still needs confirmation.
 
 Other Codex clients can start new work after the last check. Switching can close loaded conversations. See the [roadmap](ROADMAP.md) for live host acceptance and [Account switch security boundaries](docs/ACCOUNT_SWITCH_SECURITY.md) for the protocol and remaining races.

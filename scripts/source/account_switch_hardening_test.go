@@ -84,7 +84,10 @@ func isolatedAccountService(t *testing.T) (*managementService, *accountRPCCalls)
 	}
 	m.accountHooks.owned = func(context.Context, Config, bool) (func(net.Conn) error, error) { return nil, nil }
 	m.accountHooks.confirm = func(context.Context, string) (bool, error) { return true, nil }
-	m.accountHooks.open = func(string) error { t.Error("unexpected browser"); return errors.New("unexpected browser") }
+	m.accountHooks.open = func(context.Context, string) error {
+		t.Error("unexpected browser")
+		return errors.New("unexpected browser")
+	}
 	return m, calls
 }
 
@@ -581,7 +584,7 @@ func TestMCPAuthSecretsNeverReturned(t *testing.T) {
 			cfg, _ := loadOrCreateConfig(m.configPath)
 			cfg.SharedAppServerPort, _ = strconv.Atoi(strings.TrimPrefix(endpoint, "ws://127.0.0.1:"))
 			_ = writeJSONAtomic(m.configPath, cfg)
-			m.accountHooks.open = func(url string) error {
+			m.accountHooks.open = func(_ context.Context, url string) error {
 				opened++
 				if url != target {
 					t.Error("wrong URL")
@@ -636,7 +639,7 @@ func TestSwitchResponseRequiresEvidence(t *testing.T) {
 			}) {
 				return response, nil
 			})
-			got, _ := switchAccountSessionRPC(context.Background(), endpoint, "user-1", "acct-biz")
+			got, _ := switchAccountSessionRPC(context.Background(), endpoint, "user-1", "acct-biz", accountSwitchRPCOptions{timeout: 250 * time.Millisecond})
 			if got.Switched || got.LoginRequired {
 				t.Fatal("unproven success or unsafe URL")
 			}

@@ -184,7 +184,7 @@ func TestSwitchAccountSessionRPCBrowserLoginCompletes(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	got, err := switchAccountSessionRPC(ctx, endpoint, "user-1", "acct-biz", accountSwitchRPCOptions{open: func(authURL string) error {
+	got, err := switchAccountSessionRPC(ctx, endpoint, "user-1", "acct-biz", accountSwitchRPCOptions{open: func(_ context.Context, authURL string) error {
 		if !isSafeExternalAuthURL(authURL) {
 			t.Error("unsafe browser URL")
 		}
