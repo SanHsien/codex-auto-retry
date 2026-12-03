@@ -161,13 +161,21 @@ func TestLegacyAccountBackendRequiresRestart(t *testing.T) {
 	// Check refusal at the switch entry point and guidance at account discovery,
 	// which supplies the panel and MCP with the reason before a target exists.
 	result, switchErr := m.switchAccountSessionFromTray(ctx, "user-1", "acct-biz")
-	if result.Switched || !errors.Is(switchErr, errAccountBackendRestartRequired) || !strings.Contains(switchErr.Error(), "Close Codex Desktop") {
+	if result.Switched || !errors.Is(switchErr, errAccountBackendRestartRequired) {
 		t.Errorf("expected actionable switch refusal, got %+v, %v", result, switchErr)
 	}
 	var list mcpAccountListResult
 	round4CallTool(t, accountMCPSession(t, m), "list_account_sessions", nil, &list)
-	if list.Available || len(list.Sessions) != 0 || list.Reason != "shared_backend_restart_required" || !strings.Contains(list.Notice, "Close Codex Desktop") {
+	if list.Available || len(list.Sessions) != 0 || list.Reason != "shared_backend_restart_required" || switchErr == nil || list.Notice != switchErr.Error() {
 		t.Errorf("expected actionable MCP list refusal, got %+v", list)
+	}
+	for _, steps := range []string{
+		"完全關閉 Codex Desktop，從系統匣選單選擇「開啟設定」，先關閉共用後端模式，確認關閉後再啟用，最後透過安全啟動入口重新開啟 Codex",
+		"Close Codex Desktop completely, choose \"Open settings\" from the system tray menu, turn shared backend mode off, wait for it to stop, then turn it back on. Reopen Codex with the safe launcher",
+	} {
+		if !strings.Contains(list.Notice, steps) {
+			t.Errorf("missing upgrade steps %q in %q", steps, list.Notice)
+		}
 	}
 	var tray trayAccountLoader
 	tray.request(true, m.listAccountSessions)

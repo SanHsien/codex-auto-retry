@@ -191,7 +191,7 @@ Built with vanilla TypeScript and embedded into the Go MCP binary via Go `embed`
 
 ### Account and workspace switching
 
-If the upgrade keeps an older shared backend running, restart that backend once before switching accounts. Close Codex Desktop completely, turn shared backend mode off and on again in the panel, then reopen Codex with the safe launcher.
+If the upgrade keeps an older shared backend running, restart that backend once before switching accounts. Close Codex Desktop completely, choose "Open settings" from the system tray menu, turn shared backend mode off, wait for it to stop, then turn it back on. Reopen Codex with the safe launcher.
 
 Enable shared backend mode and select a target from the tray or embedded panel. Both require OK on the interactive Windows desktop. Cancel is the default, and the request expires after 30 seconds. The tray loads in the background. The panel shows account and workspace ordinals.
 

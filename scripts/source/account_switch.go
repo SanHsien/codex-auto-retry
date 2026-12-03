@@ -25,8 +25,8 @@ func accountSwitchError(zh, en string) error { return errors.New(zh + " / " + en
 const accountBackendRestartReason = "shared_backend_restart_required"
 
 var errAccountBackendRestartRequired = accountSwitchError(
-	"升級後須重啟共用後端一次才能切換帳號。請完全關閉 Codex Desktop，再將共用後端模式關閉後重新開啟。",
-	"Account switching needs a one-time shared backend restart after upgrading. Close Codex Desktop completely, then turn shared backend mode off and on again.",
+	"升級後須重啟共用後端一次才能切換帳號。請完全關閉 Codex Desktop，從系統匣選單選擇「開啟設定」，先關閉共用後端模式，確認關閉後再啟用，最後透過安全啟動入口重新開啟 Codex。",
+	"Account switching needs a one-time shared backend restart after upgrading. Close Codex Desktop completely, choose \"Open settings\" from the system tray menu, turn shared backend mode off, wait for it to stop, then turn it back on. Reopen Codex with the safe launcher.",
 )
 
 func defaultAccountSwitchHooks(dataDir string) accountSwitchHooks {
