@@ -127,6 +127,7 @@ type AccountSwitchStatus = {
   outcome: string;
   updated_at?: string;
   deadline?: string;
+  reason?: string;
 };
 
 const iconSet = { Activity, Clock, Play, RefreshCw, RotateCcw, Save, Trash2, X };
@@ -394,7 +395,12 @@ async function loadAccountSwitchStatus(refreshAtDeadline = true): Promise<void> 
       ["login_cancelled", L("已取消登入，請在 Codex 確認結果", "Sign-in cancelled; check the result in Codex")],
       ["not_sent", L("切換請求未送出", "Switch request was not sent")],
     ]);
-    label = outcomes.get(status?.outcome ?? "") ?? label;
+    const outcome = !refreshAtDeadline && status?.outcome === "unknown" ? "unknown_historical" : status?.outcome;
+    label = outcomes.get(outcome ?? "") ?? label;
+    if (status?.reason === "switch_status_corrupt") {
+      const reason = L("切換狀態檔損毀或無法讀取", "Switch status file is corrupt or unreadable");
+      label = label ? label + " · " + reason : reason;
+    }
     updatedAt = status?.updated_at;
     if (refreshAtDeadline && status?.outcome === "unknown" && status.deadline) {
       const remaining = Date.parse(status.deadline) - Date.now();

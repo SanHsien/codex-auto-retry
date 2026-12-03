@@ -128,6 +128,21 @@ test("account switches require explicit success evidence", async () => {
   }
 });
 
+test("deadline re-query stops showing waiting when the panel clock is ahead", async () => {
+  const ui = panel();
+  const backendNow = Date.parse("2026-12-03T10:00:00Z");
+  ui.run(`Date.now = () => ${backendNow + 60_000}`);
+  const updated_at = new Date(backendNow).toISOString();
+  const deadline = new Date(backendNow + 10_000).toISOString();
+  ui.response({ structuredContent: { outcome: "unknown", updated_at, deadline } });
+  await ui.run("loadAccountSwitchStatus()");
+  const refresh = [...ui.timeouts.values()].find(({ delay }) => delay === 50);
+  assert.ok(refresh, "ahead clock must trigger an early re-query");
+  refresh.callback();
+  await new Promise(setImmediate);
+  assert.match(ui.elements.get("account-switch-status").textContent, /先前的切換結果未確認|Previous switch outcome was unconfirmed/);
+});
+
 test("account names and notices are literal text, including hostile HTML", async () => {
   const ui = panel();
   const hostile = '<img src=x onerror="alert(1)">';

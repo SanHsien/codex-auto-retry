@@ -52,12 +52,17 @@ func TestSafeLauncherRequiresRPCInitialization(t *testing.T) {
 				_, _, _ = conn.ReadMessage()
 			}))
 			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			// The script bounds the RPC separately. Give a cold PowerShell
+			// process time to start and exit on a loaded Windows runner.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, powerShell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ". $env:LAUNCH_PROBE_SCRIPT; [Console]::Write((Test-CodexLaunchWebSocket $env:LAUNCH_PROBE_ENDPOINT))")
 			cmd.Env = append(os.Environ(), "LAUNCH_PROBE_SCRIPT="+script, "LAUNCH_PROBE_ENDPOINT=ws"+strings.TrimPrefix(server.URL, "http"))
 			cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 			output, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("probe %s exceeded the PowerShell process budget: %v (process: %v)", scenario, ctx.Err(), err)
+			}
 			want := "False"
 			if scenario == "healthy" {
 				want = "True"

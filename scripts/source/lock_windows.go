@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -74,16 +73,19 @@ func acquireAccountRetryLock(dataDir string, exclusive bool) (*os.File, error) {
 }
 
 func checkAccountDispatchDeadline(dataDir string) error {
-	data, err := os.ReadFile(accountSwitchStatusPath(dataDir))
-	if os.IsNotExist(err) {
-		return nil
-	}
+	path := accountSwitchStatusPath(dataDir)
+	status, _, err := loadAccountSwitchStatus(path)
 	if err != nil {
-		return err
-	}
-	var status accountSwitchStatus
-	if err := json.Unmarshal(data, &status); err != nil {
-		return err
+		// Retry readers share the dispatch lock. Only one may archive and
+		// repair the status, while all can enforce any recoverable deadline.
+		if repair, err := acquireInstanceLock(path + ".repair.lock"); err == nil {
+			defer repair.Close()
+			current, data, readErr := loadAccountSwitchStatus(path)
+			status = current
+			if readErr != nil {
+				logAccountSwitchStatusRecovery(dataDir, quarantineAccountSwitchStatus(path, data, status))
+			}
+		}
 	}
 	if status.Outcome == "unknown" && status.Deadline != nil && time.Now().Before(*status.Deadline) {
 		return errAccountRetryLockBusy
