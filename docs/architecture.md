@@ -305,13 +305,15 @@ worker restarts.
   prompt fallback is still a structured background request and runs only after
   an explicit empty-input validation rejection.
 
-Windows PowerShell is used only for read-only process ownership checks. The
-Desktop transport check reads the process tree (Toolhelp snapshot, image path,
-`ProcessCommandLineInformation`) and the TCP table (`GetExtendedTcpTable`)
-through Win32 directly; it used to be a PowerShell script that needed 5-15
-seconds. The embedded stdin stream ends with a blank submission line
-because Windows PowerShell otherwise may exit before executing its final
-compound statement.
+Shared backend ownership checks use Windows process handles to verify the
+image path, creation time, command line, and liveness. A newly launched backend
+starts suspended, is assigned to a Job Object, and then resumes. Cleanup uses
+the retained Job Object for backends launched this way. Cleanup of an adopted
+backend uses verified process handles and bounded descendant snapshots.
+
+The Desktop transport check reads the process tree (Toolhelp snapshot, image
+path, and `ProcessCommandLineInformation`) and the TCP table
+(`GetExtendedTcpTable`) directly through Win32.
 
 ## Concurrency And Retry Policy
 
