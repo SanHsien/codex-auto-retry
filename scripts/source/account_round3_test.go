@@ -133,6 +133,53 @@ func TestRound3CreationTimeRejectsNearbyIdentity(t *testing.T) {
 	}
 }
 
+func TestLegacyAccountBackendRequiresRestart(t *testing.T) {
+	m, calls := isolatedAccountService(t)
+	ctx := context.Background()
+	cfg, err := loadOrCreateConfig(m.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := newSharedServerManager(cfg, m.dataDir, nil)
+	state := accountOwnedChild(t, "app-server", "--listen", manager.Endpoint())
+	state.Endpoint = manager.Endpoint()
+	if !nativeAccountProcessOwned(ctx, state) {
+		t.Fatal("fixture is not owned")
+	}
+	state.Owner, state.Version, state.CodexHome = sharedServerOwner, appVersion, manager.codexHome
+	state.ExecutableHash = accountExecutableHash(ctx, state.Executable, false)
+	state.ProcessCreationTime = 0 // The older record omitted this JSON field.
+	if err := writeJSONAtomic(filepath.Join(m.dataDir, "shared-server.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	m.accountHooks = defaultAccountSwitchHooks(m.dataDir)
+	m.accountHooks.confirm = func(context.Context, string) (bool, error) {
+		t.Error("legacy backend reached confirmation")
+		return false, nil
+	}
+
+	// Check refusal at the switch entry point and guidance at account discovery,
+	// which supplies the panel and MCP with the reason before a target exists.
+	result, switchErr := m.switchAccountSessionFromTray(ctx, "user-1", "acct-biz")
+	if result.Switched || !errors.Is(switchErr, errAccountBackendRestartRequired) || !strings.Contains(switchErr.Error(), "Close Codex Desktop") {
+		t.Errorf("expected actionable switch refusal, got %+v, %v", result, switchErr)
+	}
+	var list mcpAccountListResult
+	round4CallTool(t, accountMCPSession(t, m), "list_account_sessions", nil, &list)
+	if list.Available || len(list.Sessions) != 0 || list.Reason != "shared_backend_restart_required" || !strings.Contains(list.Notice, "Close Codex Desktop") {
+		t.Errorf("expected actionable MCP list refusal, got %+v", list)
+	}
+	var tray trayAccountLoader
+	tray.request(true, m.listAccountSessions)
+	waitTrayLoad(t, &tray)
+	if entries, notice := tray.menu(); len(entries) != 0 || notice != list.Notice {
+		t.Errorf("expected actionable tray list refusal, got %v, %q", entries, notice)
+	}
+	if calls.Load() != 0 || calls.lists.Load() != 0 {
+		t.Error("legacy backend received an account RPC")
+	}
+}
+
 func TestRound3MCPAndTrayHideIDs(t *testing.T) {
 	m, _ := isolatedAccountService(t)
 	client := accountMCPSession(t, m)

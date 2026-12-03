@@ -22,6 +22,13 @@ var accountSwitchMutex sync.Mutex
 
 func accountSwitchError(zh, en string) error { return errors.New(zh + " / " + en) }
 
+const accountBackendRestartReason = "shared_backend_restart_required"
+
+var errAccountBackendRestartRequired = accountSwitchError(
+	"升級後須重啟共用後端一次才能切換帳號。請完全關閉 Codex Desktop，再將共用後端模式關閉後重新開啟。",
+	"Account switching needs a one-time shared backend restart after upgrading. Close Codex Desktop completely, then turn shared backend mode off and on again.",
+)
+
 func defaultAccountSwitchHooks(dataDir string) accountSwitchHooks {
 	return accountSwitchHooks{
 		owned: func(ctx context.Context, cfg Config, fresh bool) (func(net.Conn) error, error) {
@@ -127,6 +134,9 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 	approvedBackend, err := m.accountHooks.owned(listCtx, before, false)
 	if err != nil {
 		stopList()
+		if errors.Is(err, errAccountBackendRestartRequired) {
+			return AccountSessionSwitchResult{}, errAccountBackendRestartRequired
+		}
 		return fail("無法驗證共用後端的歸屬，未切換", "Cannot verify shared backend ownership; not switched")
 	}
 	list, err := listAccountSessionsRPC(listCtx, endpoint, true, approvedBackend)
@@ -181,6 +191,9 @@ func (m *managementService) runAccountSwitch(ctx context.Context, matches func(a
 	defer cancel()
 	freshBackend, err := m.accountHooks.owned(callCtx, cfg, true)
 	if err != nil {
+		if errors.Is(err, errAccountBackendRestartRequired) {
+			return AccountSessionSwitchResult{}, errAccountBackendRestartRequired
+		}
 		return fail("無法重新驗證共用後端的歸屬，未切換", "Cannot revalidate shared backend ownership; not switched")
 	}
 	verify := func(conn net.Conn) error {

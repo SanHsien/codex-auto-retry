@@ -655,6 +655,11 @@ func (m *managementService) listAccountSessions(ctx context.Context, refresh boo
 	callCtx, cancel := context.WithTimeout(ctx, accountListTimeout)
 	defer cancel()
 	verify, err := m.accountHooks.owned(callCtx, config, false)
+	if errors.Is(err, errAccountBackendRestartRequired) {
+		return AccountSessionListResult{
+			Reason: accountBackendRestartReason, Notice: errAccountBackendRestartRequired.Error(), Sessions: []AccountSession{},
+		}, nil
+	}
 	if err != nil {
 		return AccountSessionListResult{Reason: "ownership_unverified", Sessions: []AccountSession{}}, accountSwitchError("無法驗證共用後端身分", "Cannot verify shared backend ownership")
 	}

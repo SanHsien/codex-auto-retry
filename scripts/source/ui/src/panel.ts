@@ -113,6 +113,7 @@ type AccountSession = {
 type AccountSessionListResult = {
   available: boolean;
   reason?: string;
+  notice?: string;
   sessions: AccountSession[];
 };
 
@@ -317,7 +318,7 @@ function renderAccountSessions(): void {
     elements.accountWorkspaceList.replaceChildren();
     elements.accountSwitchDescription.textContent = accountSessionsLoading
       ? L("正在讀取可用帳號與工作區…", "Loading available accounts and workspaces…")
-      : L("共用後端模式下可切換個人與商務工作區", "Switch personal and business workspaces on the shared backend");
+      : accountSessions?.notice ?? L("共用後端模式下可切換個人與商務工作區", "Switch personal and business workspaces on the shared backend");
     return;
   }
   const multipleSessions = accountSessions.sessions.length > 1;
@@ -358,6 +359,7 @@ async function loadAccountSessions(showError: boolean): Promise<void> {
       accountSessions = {
         available: Boolean(candidate.available),
         reason: candidate.reason,
+        notice: candidate.notice,
         sessions: candidate.sessions,
       };
       accountSessionsLoaded = true;

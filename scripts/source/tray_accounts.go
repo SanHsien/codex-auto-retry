@@ -23,6 +23,7 @@ type trayAccountLoader struct {
 	next       uint32
 	ids        map[trayAccountKey]uint16
 	entries    []trayAccountEntry
+	notice     string
 	retryAt    time.Time
 	cancel     context.CancelFunc
 }
@@ -39,6 +40,7 @@ func (l *trayAccountLoader) request(enabled bool, load func(context.Context, boo
 		}
 		l.enabled = false
 		l.entries = nil
+		l.notice = ""
 		l.retryAt = time.Time{}
 		return
 	}
@@ -61,6 +63,7 @@ func (l *trayAccountLoader) request(enabled bool, load func(context.Context, boo
 			return
 		}
 		l.entries = nil
+		l.notice = result.Notice
 		l.retryAt = time.Now().Add(time.Minute)
 		if err != nil || !result.Available {
 			return
@@ -99,6 +102,9 @@ func (l *trayAccountLoader) menu() ([]trayAccountEntry, string) {
 		return entries, "載入中 / loading"
 	}
 	if len(entries) == 0 {
+		if l.notice != "" {
+			return nil, l.notice
+		}
 		return nil, "無法使用 / unavailable"
 	}
 	return entries, "ready"

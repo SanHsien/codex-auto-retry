@@ -32,6 +32,7 @@ type AccountSession struct {
 type AccountSessionListResult struct {
 	Available       bool             `json:"available" jsonschema:"whether the shared Codex backend answered account session queries"`
 	Reason          string           `json:"reason,omitempty" jsonschema:"privacy-safe reason when account switching is unavailable"`
+	Notice          string           `json:"notice,omitempty" jsonschema:"human-readable guidance when account switching is unavailable"`
 	ActiveSessionID string           `json:"active_session_id,omitempty" jsonschema:"currently active Codex session identifier"`
 	Sessions        []AccountSession `json:"sessions" jsonschema:"available Codex account sessions and their workspaces"`
 }

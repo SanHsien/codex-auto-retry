@@ -36,6 +36,9 @@ func (m *sharedServerManager) accountOwnership(ctx context.Context, fresh bool) 
 	if state.Owner != sharedServerOwner || state.Version == "" || !filepath.IsAbs(state.CodexHome) || !filepath.IsAbs(state.Executable) || !validSharedServerEndpoint(state.Endpoint, m.config.SharedAppServerPort) || !m.SupportsHome(state.CodexHome) {
 		return sharedServerState{}, errSharedServerOwnershipUnknown
 	}
+	if state.ProcessCreationTime == 0 {
+		return sharedServerState{}, errAccountBackendRestartRequired
+	}
 	if state.ExecutableHash == "" || accountExecutableHash(ctx, state.Executable, fresh) != state.ExecutableHash || !accountProcessOwned(ctx, m, state) || !accountListenerOwned(state) {
 		return sharedServerState{}, errSharedServerOwnershipUnknown
 	}

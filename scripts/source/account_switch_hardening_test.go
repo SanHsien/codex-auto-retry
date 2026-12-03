@@ -438,7 +438,7 @@ func TestAccountOwnershipReadOnlyAndHashPolicy(t *testing.T) {
 	cfg.SharedAppServerPort = 19234
 	manager := newSharedServerManager(cfg, dir, nil)
 	manager.codexHome = filepath.Join(dir, "home")
-	state := sharedServerState{PID: 123, Endpoint: "ws://127.0.0.1:19234", CodexHome: manager.codexHome, Executable: exe, ExecutableHash: executableHash(exe), Owner: sharedServerOwner, Version: "old-version", StartedAt: time.Now()}
+	state := sharedServerState{PID: 123, Endpoint: "ws://127.0.0.1:19234", CodexHome: manager.codexHome, Executable: exe, ExecutableHash: executableHash(exe), Owner: sharedServerOwner, Version: "old-version", StartedAt: time.Now(), ProcessCreationTime: 1}
 	path := filepath.Join(dir, "shared-server.json")
 	_ = writeJSONAtomic(path, state)
 	before, _ := os.ReadFile(path)

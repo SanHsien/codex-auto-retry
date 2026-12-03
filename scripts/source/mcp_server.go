@@ -81,6 +81,7 @@ type mcpAccountSession struct {
 type mcpAccountListResult struct {
 	Available bool                `json:"available"`
 	Reason    string              `json:"reason,omitempty"`
+	Notice    string              `json:"notice,omitempty"`
 	Sessions  []mcpAccountSession `json:"sessions"`
 }
 
@@ -173,7 +174,7 @@ func (targets *mcpAccountTargets) validate(batch *mcpAccountTargetBatch, list Ac
 
 func publicAccountList(key []byte, list AccountSessionListResult) mcpAccountListResult {
 	result := mcpAccountListResult{
-		Available: list.Available, Reason: list.Reason, Sessions: make([]mcpAccountSession, 0, len(list.Sessions)),
+		Available: list.Available, Reason: list.Reason, Notice: list.Notice, Sessions: make([]mcpAccountSession, 0, len(list.Sessions)),
 	}
 	for i, session := range list.Sessions {
 		publicSession := mcpAccountSession{
