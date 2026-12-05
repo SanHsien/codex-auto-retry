@@ -21,6 +21,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const ownershipFixtureLifetime = 15 * time.Second
+const ownershipFixtureProcessAccess = windows.SYNCHRONIZE | windows.PROCESS_QUERY_LIMITED_INFORMATION
+
 func runSharedOwnershipChild() {
 	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_LISTENER") == "1" {
 		endpoint := os.Args[len(os.Args)-1]
@@ -77,6 +80,7 @@ func runSharedOwnershipChild() {
 		}
 		return
 	}
+	exitEvent := os.Getenv(ownershipExitEvent)
 	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD") == "1" {
 		if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_DELAY_CHILD") == "1" {
 			fmt.Fprintln(os.Stdout, "ready")
@@ -86,20 +90,46 @@ func runSharedOwnershipChild() {
 		}
 		child := exec.Command(os.Args[0])
 		child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_GRANDCHILD=0")
-		child.Stdin = os.Stdin
+		if exitEvent == "" {
+			child.Stdin = os.Stdin
+		} else {
+			child.Env = append(child.Env, ownershipExitEvent+"="+os.Getenv(ownershipChildExitEvent), ownershipExitDelay+"=")
+		}
 		if err := child.Start(); err != nil {
 			fmt.Fprintln(os.Stdout, err)
 			os.Exit(1)
 		}
 		fmt.Fprintln(os.Stdout, child.Process.Pid)
-		_ = child.Wait()
-		if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_KEEP_ROOT") == "1" {
-			_, _ = io.Copy(io.Discard, os.Stdin)
+		if exitEvent == "" {
+			_ = child.Wait()
+		} else {
+			_ = child.Process.Release()
+			waitForOwnershipExitEvent(exitEvent)
 		}
 		return
 	}
 	_, _ = os.Stdout.WriteString("ready\n")
-	_, _ = io.Copy(io.Discard, os.Stdin)
+	if exitEvent == "" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	} else {
+		waitForOwnershipExitEvent(exitEvent)
+	}
+}
+
+func waitForOwnershipExitEvent(name string) {
+	event, err := windows.OpenEvent(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(name))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer windows.CloseHandle(event)
+	if status, err := windows.WaitForSingleObject(event, uint32(ownershipFixtureLifetime/time.Millisecond)); err != nil || status != windows.WAIT_OBJECT_0 {
+		fmt.Fprintf(os.Stderr, "fixture event wait = %d, %v\n", status, err)
+		os.Exit(1)
+	}
+	if delay, _ := time.ParseDuration(os.Getenv(ownershipExitDelay)); delay > 0 {
+		time.Sleep(delay)
+	}
 }
 
 func sharedOwnershipChild(t *testing.T, endpoint string) (context.Context, sharedServerState) {
@@ -113,7 +143,7 @@ func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *window
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), ownershipFixtureLifetime)
 	t.Cleanup(cancel)
 	child := exec.CommandContext(ctx, executable, sharedServerStartArguments(endpoint, "")...)
 	child.Env = append(os.Environ(), "CODEX_AUTO_RETRY_OWNERSHIP_CHILD=1")
@@ -151,7 +181,7 @@ func startSharedOwnershipChild(t *testing.T, endpoint string, grandchild *window
 		if err != nil || pid <= 0 {
 			t.Fatalf("grandchild failed to start: %q", line)
 		}
-		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+		handle, err := windows.OpenProcess(ownershipFixtureProcessAccess, false, uint32(pid))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -512,6 +542,72 @@ func testStopOwnedWhenAdoptedRootExits(t *testing.T, beforeSnapshot bool) {
 	}
 }
 
+const adoptedTreeExitDeadline = 400 * time.Millisecond
+
+const (
+	ownershipExitEvent      = "CODEX_AUTO_RETRY_OWNERSHIP_EXIT_EVENT"
+	ownershipChildExitEvent = "CODEX_AUTO_RETRY_OWNERSHIP_CHILD_EXIT_EVENT"
+	ownershipExitDelay      = "CODEX_AUTO_RETRY_OWNERSHIP_EXIT_DELAY"
+)
+
+func newOwnershipExitEvent(t *testing.T, env string) windows.Handle {
+	t.Helper()
+	id, err := windows.GenerateGUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "CodexAutoRetryTest-" + id.String()
+	event, err := windows.CreateEvent(nil, 1, 0, windows.StringToUTF16Ptr(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = windows.CloseHandle(event) })
+	t.Setenv(env, name)
+	return event
+}
+
+func signalOwnershipFixtureExit(t *testing.T, event, process windows.Handle) {
+	t.Helper()
+	if running, err := processHandleRunning(process); err != nil || !running {
+		t.Fatalf("fixture running before exit = %v, %v", running, err)
+	}
+	if err := windows.SetEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	// The worker has its own lifetime guard. Its exit is a synchronization
+	// point for the test, outside the cleanup deadline being tested.
+	if status, err := windows.WaitForSingleObject(process, windows.INFINITE); err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Fatalf("fixture exit = %d, %v", status, err)
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(process, &code); err != nil || code != 0 {
+		t.Fatalf("fixture exit code = %d, %v", code, err)
+	}
+}
+
+func TestAdoptedTreeFixtureExitSignalsAreIndependent(t *testing.T) {
+	manager := isolatedStartupManager(t)
+	// A fixture can be slow to exit even after consuming its signal.
+	t.Setenv(ownershipExitDelay, "5250ms")
+	rootExit := newOwnershipExitEvent(t, ownershipExitEvent)
+	childExit := newOwnershipExitEvent(t, ownershipChildExitEvent)
+	defer windows.SetEvent(rootExit)
+	defer windows.SetEvent(childExit)
+	var child windows.Handle
+	_, backend := startSharedOwnershipChild(t, manager.Endpoint(), &child)
+	root, err := windows.OpenProcess(ownershipFixtureProcessAccess, false, uint32(backend.PID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(root)
+
+	signalOwnershipFixtureExit(t, rootExit, root)
+	if running, err := processHandleRunning(child); err != nil || !running {
+		t.Fatalf("descendant running after root exit = %v, %v", running, err)
+	}
+	signalOwnershipFixtureExit(t, childExit, child)
+}
+
 func TestStopOwnedAdoptedTreeExitMatrix(t *testing.T) {
 	rows := []struct {
 		name       string
@@ -535,16 +631,30 @@ func TestStopOwnedAdoptedTreeExitMatrix(t *testing.T) {
 				if row.child {
 					descendant = &childHandle
 				}
-				testAdoptedTreeExit(t, phase, row.rootExits, descendant, row.childExits, row.wantClean)
+				testAdoptedTreeExit(t, phase, row.rootExits, descendant, row.childExits, row.wantClean, nil)
 			})
 		}
 	}
 }
 
-func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant *windows.Handle, childExits, wantClean bool) {
+func TestStopOwnedAdoptedTreeExitWithSlowFixtureScan(t *testing.T) {
+	var child windows.Handle
+	testAdoptedTreeExit(t, "during-scan", true, &child, true, true, func() {
+		// Delay the fixture's first scan past the cleanup budget.
+		time.Sleep(adoptedTreeExitDeadline)
+	})
+}
+
+func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant *windows.Handle, childExits, wantClean bool, beforeFirstScan func()) {
 	t.Helper()
 	manager := isolatedStartupManager(t)
-	t.Setenv("CODEX_AUTO_RETRY_OWNERSHIP_KEEP_ROOT", "1")
+	rootExit := newOwnershipExitEvent(t, ownershipExitEvent)
+	defer windows.SetEvent(rootExit)
+	var childExit windows.Handle
+	if descendant != nil {
+		childExit = newOwnershipExitEvent(t, ownershipChildExitEvent)
+		defer windows.SetEvent(childExit)
+	}
 	ctx, backend := startSharedOwnershipChild(t, manager.Endpoint(), descendant)
 	state := ownedStateFixture(t, manager, backend.Executable, backend.PID)
 	state.StartedAt = backend.StartedAt
@@ -552,9 +662,8 @@ func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant 
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
-	const access = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.PROCESS_TERMINATE | windows.SYNCHRONIZE
 	rootPID := uint32(backend.PID)
-	root, err := windows.OpenProcess(access, false, rootPID)
+	root, err := windows.OpenProcess(ownershipFixtureProcessAccess, false, rootPID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,36 +672,22 @@ func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant 
 	var child windows.Handle
 	var childPID uint32
 	if descendant != nil {
-		// Keep our own handles open so a snapshot entry still names the same
-		// process object if either process has exited before it is opened.
-		actual, err := snapshotProcessChildren()
-		if err != nil || len(actual[rootPID]) != 1 {
-			t.Fatalf("fixture descendant snapshot = %v, %v", actual[rootPID], err)
-		}
-		childPID = actual[rootPID][0]
-		child, err = windows.OpenProcess(access, false, childPID)
+		// Use the worker's retained handle. A system-wide snapshot can
+		// include an orphan whose original parent had this root's PID.
+		child = *descendant
+		childPID, err = windows.GetProcessId(child)
 		if err != nil {
 			t.Fatal(err)
-		}
-		defer windows.CloseHandle(child)
-	}
-	exit := func(handle windows.Handle) {
-		t.Helper()
-		if err := windows.TerminateProcess(handle, 1); err != nil {
-			t.Fatal(err)
-		}
-		if status, err := windows.WaitForSingleObject(handle, 5000); err != nil || status != windows.WAIT_OBJECT_0 {
-			t.Fatalf("fixture exit = %d, %v", status, err)
 		}
 	}
 	transitioned := false
 	transition := func() {
 		transitioned = true
 		if rootExits {
-			exit(root)
+			signalOwnershipFixtureExit(t, rootExit, root)
 		}
 		if childExits {
-			exit(child)
+			signalOwnershipFixtureExit(t, childExit, child)
 		}
 	}
 	snapshot, terminate, stop := snapshotVerifiedTreeChildren, terminateTreeProcess, stopOwnedTerminate
@@ -602,6 +697,9 @@ func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant 
 	passes := 0
 	snapshotVerifiedTreeChildren = func() (map[uint32][]uint32, error) {
 		passes++
+		if passes == 1 && beforeFirstScan != nil {
+			beforeFirstScan()
+		}
 		if child != 0 && passes == 1 {
 			children[rootPID] = []uint32{childPID}
 		}
@@ -615,6 +713,15 @@ func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant 
 		}
 		return children, nil
 	}
+	// The tree walk and its hooks are synchronous. Measure the wait only
+	// after the fixture's scheduled exits have signaled their handles.
+	var cleanupCtx struct{ context.Context }
+	var cancel context.CancelFunc
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
 	terminateTreeProcess = func(handle windows.Handle, _ uint32) error {
 		pid, err := windows.GetProcessId(handle)
 		if err != nil || (pid != rootPID && pid != childPID) {
@@ -626,30 +733,35 @@ func testAdoptedTreeExit(t *testing.T, phase string, rootExits bool, descendant 
 			}
 			transition()
 		}
+		if cancel == nil {
+			cleanupCtx.Context, cancel = context.WithTimeout(cleanupCtx.Context, adoptedTreeExitDeadline)
+		}
 		// Simulate termination being denied. Only the scheduled exits will
 		// signal their handles, so the other rows must reach the deadline.
 		return windows.ERROR_ACCESS_DENIED
 	}
-	var deadline time.Time
 	stopOwnedTerminate = func(ctx context.Context, root windows.Handle) error {
+		cleanupCtx.Context = context.WithoutCancel(ctx)
 		if phase == "before-first-snapshot" {
 			transition()
 		}
-		ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
-		defer cancel()
-		deadline, _ = ctx.Deadline()
-		return stop(ctx, root)
+		return stop(&cleanupCtx, root)
 	}
 
 	err = manager.StopOwned(ctx)
+	var remaining time.Duration
+	if cancel != nil {
+		deadline, _ := cleanupCtx.Deadline()
+		remaining = time.Until(deadline)
+	}
 	_, statErr := os.Stat(statePath)
 	if wantClean {
 		if err != nil || !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("cleanup = %v, record = %v, want success and record removal", err, statErr)
 		}
-	} else if err == nil || statErr != nil || time.Until(deadline) > time.Millisecond {
+	} else if err == nil || statErr != nil || cancel == nil || remaining > time.Millisecond {
 		t.Fatalf("cleanup = %v, record = %v, deadline remaining = %s; want failure at deadline and retained record",
-			err, statErr, time.Until(deadline))
+			err, statErr, remaining)
 	}
 	if !transitioned || passes == 0 {
 		t.Fatal("cleanup did not exercise the scheduled transition and scan")
