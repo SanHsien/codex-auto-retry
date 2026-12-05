@@ -131,3 +131,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 
 ## 2026-11-27：安全啟動冷開準備時限
 
 安全啟動冷開後端時，準備時限只有 6 秒，短於後端自身最長 12 秒的就緒等待。`de6cc20`（2026-11-27）將 worker 時限調為 18 秒、啟動器請求有效期調為 20 秒，仍保留請求到期及官方連線備援。回歸測試在修正前失敗，修正後通過。真機紀錄只有 `backend_prepare_failed`，仍須安裝新版後驗收桌面接續。
+
+### 2026-12-05 協定冒煙修正
+
+- `12f9bc0` 允許指定本機 Codex CLI 給兩支隔離測試。空回應測試會等待 app-server 實際退出，再清除其獨立目錄。首次嘗試在清理時遇 Windows EPERM。修正後兩支測試皆以結束碼 0 完成。證據涵蓋空回應後保留原對話內容的接續，以及達上限後封鎖 active goal。正式 Desktop 原生切換與自然失敗接續仍待實機驗收。
