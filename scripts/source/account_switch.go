@@ -290,9 +290,12 @@ func (m *managementService) checkAccountDialogCooldown(now time.Time) error {
 }
 
 // Check the same target and label on the socket that will send the switch.
+// Re-list with the same refreshWorkspaceMetadata=true used for the approved
+// list: without it Codex omits workspace names and non-selected workspaces,
+// so the comparison could never match (live failure 2026-12-08).
 func checkApprovedAccountTarget(ctx context.Context, client *appServerRPCClient, target accountWorkspaceChoice, validateList func(AccountSessionListResult) bool) error {
 	var raw rawAccountSessionListResponse
-	if err := client.Call(ctx, "accountSession/list", map[string]any{"refreshWorkspaceMetadata": false}, &raw); err != nil {
+	if err := client.Call(ctx, "accountSession/list", map[string]any{"refreshWorkspaceMetadata": true}, &raw); err != nil {
 		return errAccountSwitchNotSent
 	}
 	list, err := prepareAccountTargets(decodeAccountSessionList(raw))
