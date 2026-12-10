@@ -351,20 +351,22 @@ func TestSwitchCancelledBeforeSend(t *testing.T) {
 }
 
 func TestSwitchRejectsRestartableStateAndQueuedCommands(t *testing.T) {
-	for _, name := range []string{"restart", "future", "expired_transport", "command", "temp_command", "directory", "unreadable_commands", "deferred", "missing_status"} {
+	for _, name := range []string{"restart", "future", "quota_reset", "command", "temp_command", "directory", "unreadable_commands", "deferred", "missing_status"} {
 		t.Run(name, func(t *testing.T) {
 			m, _ := isolatedAccountService(t)
 			st := newRuntimeState()
 			switch name {
-			case "restart", "future", "expired_transport":
+			case "restart", "future", "quota_reset":
 				at := time.Now()
 				if name == "future" {
 					at = at.Add(time.Hour)
 				}
-				if name == "expired_transport" {
-					at = at.Add(-time.Hour)
+				thread := ThreadState{Stopped: &StoppedRetry{Reason: "codex_restart_required", FailedAt: at}}
+				if name == "quota_reset" {
+					thread.Stopped.FailedAt = at.Add(-24 * time.Hour)
+					thread.QuotaResetAt = at.Add(time.Hour)
 				}
-				st.Threads["t"] = ThreadState{Stopped: &StoppedRetry{Reason: "codex_restart_required", FailedAt: at}}
+				st.Threads["t"] = thread
 				if err := writeJSONAtomic(m.statePath, st); err != nil {
 					t.Fatal(err)
 				}
@@ -385,6 +387,27 @@ func TestSwitchRejectsRestartableStateAndQueuedCommands(t *testing.T) {
 			err := m.accountRetriesIdle()
 			if (err == nil) != (name == "missing_status") {
 				t.Fatalf("guard=%v", err)
+			}
+		})
+	}
+}
+
+func TestSwitchAllowsExpiredTransportStops(t *testing.T) {
+	for _, reason := range []string{"codex_restart_required", "shared_app_server_disabled"} {
+		t.Run(reason, func(t *testing.T) {
+			m, calls := isolatedAccountService(t)
+			at := time.Now().Add(-24 * time.Hour)
+			st := newRuntimeState()
+			st.Threads["t"] = ThreadState{
+				LastStartedTurnID: "failed-turn",
+				Stopped:           &StoppedRetry{Reason: reason, FailedAt: at, FailedTurnID: "failed-turn"},
+			}
+			if err := writeJSONAtomic(m.statePath, st); err != nil {
+				t.Fatal(err)
+			}
+			result, err := m.switchAccountSession(context.Background(), "user-1", "acct-biz")
+			if err != nil || !result.Switched || calls.Load() != 1 {
+				t.Fatalf("switch result=%+v calls=%d err=%v", result, calls.Load(), err)
 			}
 		})
 	}

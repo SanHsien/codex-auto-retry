@@ -136,29 +136,29 @@ var (
 )
 
 type trayApp struct {
-	hwnd                uintptr
-	dataDir             string
-	logger              *safeLogger
-	cancel              context.CancelFunc
-	service             *managementService
-	icons               map[string]uintptr
-	lastTip             string
-	lastIcon            string
-	lastStopped         int
-	lastGoalStopped     int
-	lastGoalFailed      int
-	lastRestartRequired int
-	lastCodexStopped    int
-	lastSharedDisabled  int
-	initialized         bool
-	settingsMu          sync.Mutex
-	settingsOpen        bool
-	taskbarCreated      uint32
-	restoreIconFunc     func()
-	accounts            trayAccountLoader
-	menuSnapshot        ManagementSnapshot
-	snapshotPending     atomic.Bool
-	snapshotUpdate      atomic.Pointer[traySnapshotUpdate]
+	hwnd               uintptr
+	dataDir            string
+	logger             *safeLogger
+	cancel             context.CancelFunc
+	service            *managementService
+	icons              map[string]uintptr
+	lastTip            string
+	lastIcon           string
+	lastStopped        int
+	lastGoalStopped    int
+	lastGoalFailed     int
+	safeLaunchNotified bool
+	lastCodexStopped   int
+	lastSharedDisabled int
+	initialized        bool
+	settingsMu         sync.Mutex
+	settingsOpen       bool
+	taskbarCreated     uint32
+	restoreIconFunc    func()
+	accounts           trayAccountLoader
+	menuSnapshot       ManagementSnapshot
+	snapshotPending    atomic.Bool
+	snapshotUpdate     atomic.Pointer[traySnapshotUpdate]
 }
 
 type traySnapshotUpdate struct {
@@ -374,12 +374,11 @@ func (a *trayApp) renderSnapshot(snapshot ManagementSnapshot, err error) {
 	a.setVisual(iconState, tip)
 	goalStopped := goalEmptyResponseStoppedCount(snapshot.Retries)
 	goalFailed := goalEmptyResponseBlockFailedCount(snapshot.Retries)
-	restartRequired := stoppedReasonCount(snapshot.Retries, "codex_restart_required")
 	codexStopped := stoppedReasonCount(snapshot.Retries, "codex_not_running")
 	sharedDisabled := stoppedReasonCount(snapshot.Retries, "shared_app_server_disabled")
 	limitStopped := retryLimitStoppedCount(snapshot.Retries)
-	if a.initialized && snapshot.ShowNotifications && restartRequired > a.lastRestartRequired {
-		a.notify(L("需要重新啟動 Codex", "Restart Codex"), L("重新啟動一次 Codex 後，等待中的自動重試會自行恢復。", "Restart Codex once; pending automatic retries then resume on their own."))
+	if a.shouldNotifySafeLaunch(snapshot) {
+		a.notify(L("請透過安全啟動入口重開 Codex", "Reopen Codex with the safe launcher"), L("請完全關閉 Codex Desktop，再透過安全啟動入口開啟，讓自動重試可使用共用後端。", "Close Codex Desktop completely, then open it with the safe launcher so automatic retries can use the shared backend."))
 	} else if a.initialized && snapshot.ShowNotifications && codexStopped > a.lastCodexStopped {
 		a.notify(L("Codex 已結束", "Codex exited"), L("相關任務已停止自動重試。啟動 Codex 後可從設定中重新開始。", "Automatic retries for these tasks stopped. Start Codex, then restart them from the settings."))
 	} else if a.initialized && snapshot.ShowNotifications && sharedDisabled > a.lastSharedDisabled {
@@ -394,10 +393,24 @@ func (a *trayApp) renderSnapshot(snapshot ManagementSnapshot, err error) {
 	a.lastStopped = limitStopped
 	a.lastGoalStopped = goalStopped
 	a.lastGoalFailed = goalFailed
-	a.lastRestartRequired = restartRequired
 	a.lastCodexStopped = codexStopped
 	a.lastSharedDisabled = sharedDisabled
 	a.initialized = true
+}
+
+func (a *trayApp) shouldNotifySafeLaunch(snapshot ManagementSnapshot) bool {
+	if !snapshot.Running {
+		return false
+	}
+	if snapshot.ControllerState != "codex_restart_required" {
+		a.safeLaunchNotified = false
+		return false
+	}
+	if !snapshot.ShowNotifications || a.safeLaunchNotified {
+		return false
+	}
+	a.safeLaunchNotified = true
+	return true
 }
 
 func stoppedReasonCount(retries []ManagedRetry, reason string) int {

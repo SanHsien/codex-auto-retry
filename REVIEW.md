@@ -136,3 +136,8 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 
 ### 2026-12-05 協定冒煙修正
 
 - `12f9bc0` 允許指定本機 Codex CLI 給兩支隔離測試。空回應測試會等待 app-server 實際退出，再清除其獨立目錄。首次嘗試在清理時遇 Windows EPERM。修正後兩支測試皆以結束碼 0 完成。證據涵蓋空回應後保留原對話內容的接續，以及達上限後封鎖 active goal。正式 Desktop 原生切換與自然失敗接續仍待實機驗收。
+
+### 2026-12-08 真機測試後續
+
+- A（2026-12-10，`FIX_COMMIT_SHA`）帳號切換曾被 19 筆舊的傳輸停止紀錄阻擋。切換持鎖時沿用守護程式的恢復資格，保留未來仍可能恢復的紀錄對切換的阻擋，並略過已過期紀錄。回歸測試覆蓋兩種舊停止原因。
+- B（2026-12-10，`FIX_COMMIT_SHA`）系統匣改在首次看到有效的 `codex_restart_required` 狀態時提示使用安全啟動入口，每次狀態持續期間提示一次，並遵守通知設定。啟動健康檢查維持既有降級流程。真機日誌的 `codex_background_channel_unavailable` 同時涵蓋舊程序不存在、所有權無法驗證與端點無回應，現有證據無法判定是哪一步失敗。

@@ -63,9 +63,10 @@ func (m *managementService) accountRetriesIdle() error {
 	if err != nil || len(data) > maxRuntimeStateBytes || json.Unmarshal(data, &state) != nil || state.Version != 5 || state.Threads == nil {
 		return accountSwitchError("無法讀取重試狀態，未切換", "Cannot read retry state; not switched")
 	}
+	now := time.Now()
 	for _, thread := range state.Threads {
 		if thread.Pending != nil || thread.Awaiting != nil || thread.GoalStop != nil ||
-			canReopenTransportRetry(thread, time.Now()) || (thread.Stopped != nil && (thread.Stopped.Reason == "codex_restart_required" || thread.Stopped.Reason == "shared_app_server_disabled")) {
+			canStillReopenTransportRetry(thread, now) {
 			return accountSwitchError("仍有執行中或等待中的自動重試，未切換", "Automatic retries are active, awaiting or pending; not switched")
 		}
 	}

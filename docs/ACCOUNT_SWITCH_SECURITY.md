@@ -20,6 +20,7 @@ Tray popup selection / Panel through MCP
 - 若升級後仍在使用缺少精確建立時間的舊後端紀錄，帳號清單會回報 `shared_backend_restart_required`，切換請求會被拒絕。請完全關閉 Codex Desktop，從系統匣選單選擇「開啟設定」，先關閉共用後端模式，確認關閉後再啟用，最後透過安全啟動入口重新開啟 Codex。
 - If an upgrade keeps an older backend record without an exact creation time, the account list reports `shared_backend_restart_required` and switching is refused. Close Codex Desktop completely, choose "Open settings" from the system tray menu, turn shared backend mode off, wait for it to stop, then turn it back on. Reopen Codex with the safe launcher.
 - 送出前先取得與重試排程、指令佇列及派送共用的跨程序鎖。另查詢已載入的 thread 狀態，活動中、未知或查詢失敗均拒絕送出。 / Before sending, the switcher takes the cross-process lock shared by the retry scheduler, queue, and sender. It reads the status of loaded threads and refuses to send on active, unknown, or unreadable status.
+- 持鎖期間檢查停止紀錄時，沿用守護程式判斷傳輸恢復的資格及 30 分鐘窗口。尚在等待額度重置或失敗時間在未來時，按最早可能恢復的時間檢查。此檢查略過已過期的停止紀錄，並保留原有紀錄供查詢。 / Under the lock, the switcher uses the daemon's transport recovery eligibility rules and 30-minute window. It checks at the earliest possible recovery time if a quota reset or failure timestamp is in the future. Expired stops are skipped and retained for inspection.
 
 ## MCP 可見資料 / MCP data
 
