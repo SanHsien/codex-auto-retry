@@ -2,7 +2,7 @@ package main
 
 import "time"
 
-const appVersion = "1.3.0"
+const appVersion = "1.4.0"
 
 var buildSourceHash = "development"
 

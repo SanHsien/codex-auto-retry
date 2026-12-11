@@ -10,6 +10,8 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
 ### Added
 - **Codex account and workspace switching**: choose an account/workspace from the tray or embedded panel with shared backend mode enabled. The panel uses masked identities and numbered labels; the native confirmation identifies the full target.
 - Restored the hardened account and workspace switcher on this branch. Maintainer-present live testing is pending.
