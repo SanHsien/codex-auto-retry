@@ -244,8 +244,8 @@ func TestDesktopTransportHungSnapshotReportsControllerTimeout(t *testing.T) {
 // not Codex Desktop is running. 1 s is 1/20 of the limit; the native probe
 // measured in milliseconds.
 func TestDesktopTransportLiveProbeStaysFarBelowTimeout(t *testing.T) {
-	if os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
-		t.Skip("set CODEX_AUTO_RETRY_LIVE_PROBES=1 to query the live desktop")
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" && os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
+		t.Skip("enable native probes on isolated CI or explicitly opt in to live probes")
 	}
 	checker := nativeDesktopTransportChecker{expectedEndpoint: func() string { return "ws://127.0.0.1:49622" }}
 	for i := 0; i < 5; i++ {

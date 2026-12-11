@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -25,13 +26,13 @@ var settingsPowerShell string
 
 const (
 	wmDestroy          = 0x0002
-	wmCommand          = 0x0111
 	wmTimer            = 0x0113
 	wmClose            = 0x0010
 	wmNull             = 0x0000
 	wmLButtonDblClk    = 0x0203
 	wmRButtonUp        = 0x0205
 	wmAppTray          = 0x8001
+	wmAppTraySnapshot  = 0x8002
 	taskbarCreatedName = "TaskbarCreated"
 
 	nimAdd     = 0
@@ -43,10 +44,13 @@ const (
 	nifInfo    = 0x10
 
 	mfString       = 0x0000
+	mfPopup        = 0x0010
 	mfGrayed       = 0x0001
+	mfChecked      = 0x0008
 	mfSeparator    = 0x0800
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
+	tpmNoNotify    = 0x0080
 
 	menuOpenSettings       = 1001
 	menuTogglePause        = 1002
@@ -54,6 +58,9 @@ const (
 	menuOpenStartupManager = 1004
 	menuOpenDataDir        = 1005
 	menuOpenLogFile        = 1006
+	menuAccountSwitchBase  = 2000
+	menuLastAccountSwitch  = 1999
+	menuAccountSwitchMax   = 20
 	trayTimerID            = 1
 )
 
@@ -129,25 +136,34 @@ var (
 )
 
 type trayApp struct {
-	hwnd                uintptr
-	dataDir             string
-	logger              *safeLogger
-	cancel              context.CancelFunc
-	service             *managementService
-	icons               map[string]uintptr
-	lastTip             string
-	lastIcon            string
-	lastStopped         int
-	lastGoalStopped     int
-	lastGoalFailed      int
-	lastRestartRequired int
-	lastCodexStopped    int
-	lastSharedDisabled  int
-	initialized         bool
-	settingsMu          sync.Mutex
-	settingsOpen        bool
-	taskbarCreated      uint32
-	restoreIconFunc     func()
+	hwnd               uintptr
+	dataDir            string
+	logger             *safeLogger
+	cancel             context.CancelFunc
+	service            *managementService
+	icons              map[string]uintptr
+	lastTip            string
+	lastIcon           string
+	lastStopped        int
+	lastGoalStopped    int
+	lastGoalFailed     int
+	safeLaunchNotified bool
+	lastCodexStopped   int
+	lastSharedDisabled int
+	initialized        bool
+	settingsMu         sync.Mutex
+	settingsOpen       bool
+	taskbarCreated     uint32
+	restoreIconFunc    func()
+	accounts           trayAccountLoader
+	menuSnapshot       ManagementSnapshot
+	snapshotPending    atomic.Bool
+	snapshotUpdate     atomic.Pointer[traySnapshotUpdate]
+}
+
+type traySnapshotUpdate struct {
+	snapshot ManagementSnapshot
+	err      error
 }
 
 func runTray(ctx context.Context, cancel context.CancelFunc, dataDir string, logger *safeLogger) error {
@@ -219,6 +235,11 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmTimer:
 		app.refresh()
 		return 0
+	case wmAppTraySnapshot:
+		if update := app.snapshotUpdate.Swap(nil); update != nil {
+			app.renderSnapshot(update.snapshot, update.err)
+		}
+		return 0
 	case wmAppTray:
 		switch uint32(lParam) {
 		case wmLButtonDblClk:
@@ -226,9 +247,6 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		case wmRButtonUp:
 			app.showMenu()
 		}
-		return 0
-	case wmCommand:
-		app.handleCommand(uint16(wParam & 0xffff))
 		return 0
 	case wmClose:
 		procDestroyWindow.Call(hwnd)
@@ -299,13 +317,27 @@ func restoreTrayIcon(add func() bool, remove func(), refresh func()) bool {
 }
 
 func (a *trayApp) refresh() {
+	if !a.snapshotPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		snapshot, err := a.service.snapshot(time.Now().UTC())
+		a.accounts.request(err == nil && snapshot.SharedAppServerEnabled, a.service.listAccountSessions)
+		a.snapshotUpdate.Store(&traySnapshotUpdate{snapshot, err})
+		a.snapshotPending.Store(false)
+		procPostMessage.Call(a.hwnd, wmAppTraySnapshot, 0, 0)
+	}()
+}
+
+func (a *trayApp) renderSnapshot(snapshot ManagementSnapshot, err error) {
 	language := uiLanguage(a.dataDir)
 	L := func(zh, en string) string { return text(language, zh, en) }
-	snapshot, err := a.service.snapshot(time.Now().UTC())
 	if err != nil {
+		a.menuSnapshot = ManagementSnapshot{}
 		a.setTip(L("Codex Auto Retry - 狀態讀取失敗", "Codex Auto Retry - Status unavailable"))
 		return
 	}
+	a.menuSnapshot = snapshot
 	tip := L("Codex Auto Retry - 執行中", "Codex Auto Retry - Running")
 	iconState := "running"
 	if snapshot.ControllerState == "codex_restart_required" {
@@ -342,12 +374,11 @@ func (a *trayApp) refresh() {
 	a.setVisual(iconState, tip)
 	goalStopped := goalEmptyResponseStoppedCount(snapshot.Retries)
 	goalFailed := goalEmptyResponseBlockFailedCount(snapshot.Retries)
-	restartRequired := stoppedReasonCount(snapshot.Retries, "codex_restart_required")
 	codexStopped := stoppedReasonCount(snapshot.Retries, "codex_not_running")
 	sharedDisabled := stoppedReasonCount(snapshot.Retries, "shared_app_server_disabled")
 	limitStopped := retryLimitStoppedCount(snapshot.Retries)
-	if a.initialized && snapshot.ShowNotifications && restartRequired > a.lastRestartRequired {
-		a.notify(L("需要重新啟動 Codex", "Restart Codex"), L("重新啟動一次 Codex 後，等待中的自動重試會自行恢復。", "Restart Codex once; pending automatic retries then resume on their own."))
+	if a.shouldNotifySafeLaunch(snapshot) {
+		a.notify(L("請透過安全啟動入口重開 Codex", "Reopen Codex with the safe launcher"), L("請完全關閉 Codex Desktop，再透過安全啟動入口開啟，讓自動重試可使用共用後端。", "Close Codex Desktop completely, then open it with the safe launcher so automatic retries can use the shared backend."))
 	} else if a.initialized && snapshot.ShowNotifications && codexStopped > a.lastCodexStopped {
 		a.notify(L("Codex 已結束", "Codex exited"), L("相關任務已停止自動重試。啟動 Codex 後可從設定中重新開始。", "Automatic retries for these tasks stopped. Start Codex, then restart them from the settings."))
 	} else if a.initialized && snapshot.ShowNotifications && sharedDisabled > a.lastSharedDisabled {
@@ -362,10 +393,24 @@ func (a *trayApp) refresh() {
 	a.lastStopped = limitStopped
 	a.lastGoalStopped = goalStopped
 	a.lastGoalFailed = goalFailed
-	a.lastRestartRequired = restartRequired
 	a.lastCodexStopped = codexStopped
 	a.lastSharedDisabled = sharedDisabled
 	a.initialized = true
+}
+
+func (a *trayApp) shouldNotifySafeLaunch(snapshot ManagementSnapshot) bool {
+	if !snapshot.Running {
+		return false
+	}
+	if snapshot.ControllerState != "codex_restart_required" {
+		a.safeLaunchNotified = false
+		return false
+	}
+	if !snapshot.ShowNotifications || a.safeLaunchNotified {
+		return false
+	}
+	a.safeLaunchNotified = true
+	return true
 }
 
 func stoppedReasonCount(retries []ManagedRetry, reason string) int {
@@ -468,7 +513,7 @@ func (a *trayApp) notify(title, text string) {
 func (a *trayApp) showMenu() {
 	language := uiLanguage(a.dataDir)
 	L := func(zh, en string) string { return text(language, zh, en) }
-	snapshot, _ := a.service.snapshot(time.Now().UTC())
+	snapshot := a.menuSnapshot
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
 		return
@@ -485,6 +530,27 @@ func (a *trayApp) showMenu() {
 	appendTrayMenu(menu, mfString, menuOpenStartupManager, L("開啟啟動管理員…", "Open startup manager…"))
 	appendTrayMenu(menu, mfString, menuOpenDataDir, L("開啟設定與日誌資料夾", "Open config & log folder"))
 	appendTrayMenu(menu, mfString, menuOpenLogFile, L("檢視執行日誌 (daemon.log)", "View daemon log (daemon.log)"))
+
+	entries, state := a.accounts.menu()
+	accountMenu, _, _ := procCreatePopupMenu.Call()
+	if accountMenu != 0 {
+		appendTrayMenu(accountMenu, mfString, menuLastAccountSwitch, L("上次切換結果", "Last switch outcome"))
+		if state != "ready" {
+			appendTrayMenu(accountMenu, mfGrayed, 0, state)
+		}
+		for _, entry := range entries {
+			flags := uint32(mfString)
+			if entry.choice.Active {
+				flags |= mfChecked
+			}
+			appendTrayMenu(accountMenu, flags, entry.id, formatWorkspaceLabel(entry.choice))
+		}
+		caption, _ := windows.UTF16PtrFromString(L("Codex 帳號／工作區", "Codex account / workspace"))
+		if ok, _, _ := procAppendMenu.Call(menu, mfPopup, accountMenu, uintptr(unsafe.Pointer(caption))); ok == 0 {
+			procDestroyMenu.Call(accountMenu)
+		}
+	}
+
 	appendTrayMenu(menu, mfSeparator, 0, "")
 	pauseText := L("暫停自動重試", "Pause automatic retry")
 	if snapshot.Paused {
@@ -496,7 +562,7 @@ func (a *trayApp) showMenu() {
 	var point trayPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&point)))
 	procSetForegroundWindow.Call(a.hwnd)
-	command, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmReturnCmd, uintptr(point.X), uintptr(point.Y), 0, a.hwnd, 0)
+	command, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmReturnCmd|tpmNoNotify, uintptr(point.X), uintptr(point.Y), 0, a.hwnd, 0)
 	if command != 0 {
 		a.handleCommand(uint16(command))
 	}
@@ -527,10 +593,50 @@ func (a *trayApp) handleCommand(command uint16) {
 			_, _ = a.service.setPaused(!snapshot.Paused, time.Now().UTC())
 		}
 		a.refresh()
+	case menuLastAccountSwitch:
+		status := a.service.readAccountSwitchStatus()
+		language := uiLanguage(a.dataDir)
+		message := status.label(language)
+		if status.UpdatedAt != nil {
+			message += " (" + status.UpdatedAt.Local().Format(time.DateTime) + ")"
+		}
+		a.notify(text(language, "上次切換結果", "Last switch outcome"), message)
 	case menuExit:
 		a.cancel()
 		procPostMessage.Call(a.hwnd, wmClose, 0, 0)
+	default:
+		if choice, ok := a.accounts.resolve(command); ok {
+			a.switchAccountChoice(choice)
+		}
 	}
+}
+
+func (a *trayApp) switchAccountChoice(choice accountWorkspaceChoice) {
+	language := uiLanguage(a.dataDir)
+	L := func(zh, en string) string { return text(language, zh, en) }
+	label := strings.ReplaceAll(accountTargetLabel(choice), "\n", " | ")
+	go func() {
+		ctx := context.Background()
+		res, err := a.service.switchAccountSessionFromTray(ctx, choice.SessionID, choice.AccountID)
+		if err != nil {
+			a.logger.Printf("account switch failed category=account_switch")
+			a.notify(L("切換帳號失敗", "Account switch failed"), err.Error())
+			return
+		}
+		if res.LoginRequired {
+			a.notify(L("需要瀏覽器登入", "Browser sign-in required"), fmt.Sprintf(L("請在瀏覽器完成「%s」的登入驗證。", "Complete sign-in for \"%s\" in your browser."), label))
+			return
+		}
+		if res.AlreadyActive {
+			a.notify(L("工作區已啟用", "Workspace already active"), res.Notice)
+			return
+		}
+		if !res.Switched {
+			a.notify(L("切換結果未確認", "Switch unconfirmed"), res.Notice)
+			return
+		}
+		a.notify(L("已切換 Codex 工作區", "Switched Codex workspace"), fmt.Sprintf(L("已切換至：%s", "Switched to: %s"), label))
+	}()
 }
 
 func (a *trayApp) openDataDir() {

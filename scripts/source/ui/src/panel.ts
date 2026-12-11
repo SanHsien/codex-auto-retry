@@ -98,6 +98,39 @@ type ToolResult = {
   content?: Array<{ type: string; text?: string }>;
 };
 
+type AccountWorkspace = {
+  target: string;
+  label: string;
+  kind?: string;
+  active: boolean;
+};
+
+type AccountSession = {
+  label: string;
+  workspaces: AccountWorkspace[];
+};
+
+type AccountSessionListResult = {
+  available: boolean;
+  reason?: string;
+  notice?: string;
+  sessions: AccountSession[];
+};
+
+type AccountSessionSwitchResult = {
+  already_active?: boolean;
+  switched: boolean;
+  login_required: boolean;
+  notice?: string;
+};
+
+type AccountSwitchStatus = {
+  outcome: string;
+  updated_at?: string;
+  deadline?: string;
+  reason?: string;
+};
+
 const iconSet = { Activity, Clock, Play, RefreshCw, RotateCcw, Save, Trash2, X };
 const elements = {
   shell: required<HTMLElement>("app-shell"),
@@ -115,6 +148,11 @@ const elements = {
   sharedAppServerToggle: required<HTMLInputElement>("shared-app-server-toggle"),
   sharedAppServerDescription: required<HTMLElement>("shared-app-server-description"),
   sharedAppServerPort: required<HTMLElement>("shared-app-server-port"),
+  accountSwitchRow: required<HTMLElement>("account-switch-row"),
+  accountSwitchStatus: required<HTMLElement>("account-switch-status"),
+  accountSwitchDescription: required<HTMLElement>("account-switch-description"),
+  accountWorkspaceList: required<HTMLElement>("account-workspace-list"),
+  accountRefreshButton: required<HTMLButtonElement>("account-refresh-button"),
   startupApprovalStatus: required<HTMLElement>("startup-approval-status"),
   pauseDescription: required<HTMLElement>("pause-description"),
   retryPrompt: required<HTMLTextAreaElement>("retry-prompt"),
@@ -145,6 +183,10 @@ let savedSettings = "";
 let busyCount = 0;
 let noticeTimer = 0;
 let statusPollInFlight = false;
+let accountSessions: AccountSessionListResult | null = null;
+let accountSessionsLoaded = false;
+let accountSessionsLoading = false;
+let accountSessionsGeneration = 0;
 // The interface language comes from the shared ui-language.json preference,
 // reported in every snapshot. Traditional Chinese is the default.
 let language: "zh" | "en" = "zh";
@@ -249,8 +291,164 @@ function render(next: ManagementSnapshot): void {
   renderMetrics(next);
   renderQueue(next);
   renderScanTime(next);
+  elements.accountSwitchRow.hidden = !next.shared_app_server_enabled;
+  if (next.shared_app_server_enabled) {
+    renderAccountSessions();
+    if (app && !accountSessionsLoaded && !accountSessionsLoading) {
+      void loadAccountSessions(false);
+    }
+  } else {
+    accountSessions = null;
+    accountSessionsLoaded = false;
+    accountSessionsGeneration++;
+  }
   if (next.notice) showNotice(next.notice, false);
   refreshIcons();
+}
+
+function formatWorkspaceButtonLabel(session: AccountSession, ws: AccountWorkspace, multipleSessions: boolean): string {
+  const kind = ws.kind === "personal" ? L("個人", "Personal")
+    : ws.kind === "workspace" ? L("工作區", "Workspace") : L("未知", "Unknown");
+  const label = [kind, ws.label].join(" · ");
+  return multipleSessions ? label + " (" + session.label + ")" : label;
+}
+
+function renderAccountSessions(): void {
+  if (!accountSessions || !accountSessions.available) {
+    elements.accountWorkspaceList.replaceChildren();
+    elements.accountSwitchDescription.textContent = accountSessionsLoading
+      ? L("正在讀取可用帳號與工作區…", "Loading available accounts and workspaces…")
+      : accountSessions?.notice ?? L("共用後端模式下可切換個人與商務工作區", "Switch personal and business workspaces on the shared backend");
+    return;
+  }
+  const multipleSessions = accountSessions.sessions.length > 1;
+  const buttons: HTMLElement[] = [];
+  for (const session of accountSessions.sessions) {
+    for (const ws of session.workspaces) {
+      const label = formatWorkspaceButtonLabel(session, ws, multipleSessions);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = ws.active ? "workspace-pill is-active" : "workspace-pill";
+      button.textContent = ws.active ? `✓ ${label}` : label;
+      button.disabled = ws.active || busyCount > 0;
+      if (!ws.active) {
+        button.addEventListener("click", () => void switchAccountWorkspace(ws.target, label));
+      }
+      buttons.push(button);
+    }
+  }
+  elements.accountWorkspaceList.replaceChildren(...buttons);
+  elements.accountSwitchDescription.textContent = buttons.length > 0
+    ? L("點選即可透過共用後端切換個人帳號或商務工作區", "Click to switch between personal and business workspaces via the shared backend")
+    : L("目前未偵測到可切換的工作區", "No switchable workspaces found");
+}
+
+async function loadAccountSessions(showError: boolean): Promise<void> {
+  if (!app || accountSessionsLoading) return;
+  const generation = accountSessionsGeneration;
+  accountSessionsLoading = true;
+  accountSessionsLoaded = true; // One attempt per enable; failures require manual refresh.
+  accountSessions = null;
+  elements.accountRefreshButton.disabled = true;
+  renderAccountSessions();
+  try {
+    const result = (await app.callServerTool({ name: "list_account_sessions", arguments: {} }, { timeout: 50_000 })) as ToolResult;
+    if (generation !== accountSessionsGeneration) return;
+    const candidate = result.structuredContent as Partial<AccountSessionListResult> | undefined;
+    if (candidate && Array.isArray(candidate.sessions)) {
+      accountSessions = {
+        available: Boolean(candidate.available),
+        reason: candidate.reason,
+        notice: candidate.notice,
+        sessions: candidate.sessions,
+      };
+      accountSessionsLoaded = true;
+    }
+  } catch (error) {
+    if (showError) showNotice(error instanceof Error ? L("讀取帳號失敗：", "Failed to list accounts: ") + error.message : L("讀取帳號失敗", "Failed to list accounts"), true);
+  } finally {
+    accountSessionsLoading = false;
+    elements.accountRefreshButton.disabled = false;
+    renderAccountSessions();
+  }
+}
+
+let switchStatusRequest = 0;
+let switchStatusTimer: number | undefined;
+
+async function loadAccountSwitchStatus(refreshAtDeadline = true): Promise<void> {
+  if (!app) return;
+  const request = ++switchStatusRequest;
+  window.clearTimeout(switchStatusTimer);
+  let label = L("無法讀取上次切換結果", "Last switch outcome unavailable");
+  let updatedAt: string | undefined;
+  try {
+    const result = (await app.callServerTool({ name: "get_account_switch_status", arguments: {} })) as ToolResult;
+    const status = result.isError ? undefined : result.structuredContent as Partial<AccountSwitchStatus> | undefined;
+    if (request !== switchStatusRequest) return;
+    const outcomes = new Map<string, string>([
+      ["none", ""],
+      ["unknown_historical", L("先前的切換結果未確認", "Previous switch outcome was unconfirmed")],
+      ["login_failed", L("登入失敗，請在 Codex 確認結果", "Sign-in failed; check the result in Codex")],
+      ["login_timed_out", L("等待登入逾時，請在 Codex 確認結果", "Timed out waiting for sign-in; check the result in Codex")],
+      ["unknown", L("切換結果未知，Codex 可能仍在等待登入", "Switch outcome unknown; Codex may still be waiting for sign-in")],
+      ["switched", L("已切換 Codex 帳號／工作區", "Codex account or workspace switched")],
+      ["login_required", L("已交由瀏覽器登入，請在 Codex 確認結果", "Sign-in handed to browser; check the result in Codex")],
+      ["login_cancelled", L("已取消登入，請在 Codex 確認結果", "Sign-in cancelled; check the result in Codex")],
+      ["not_sent", L("切換請求未送出", "Switch request was not sent")],
+    ]);
+    const outcome = !refreshAtDeadline && status?.outcome === "unknown" ? "unknown_historical" : status?.outcome;
+    label = outcomes.get(outcome ?? "") ?? label;
+    if (status?.reason === "switch_status_unreadable") {
+      label = L("無法讀取切換狀態檔，派送已暫停", "Dispatch blocked: switch status file is unreadable");
+    } else if (status?.reason === "switch_status_corrupt") {
+      const reason = L("切換狀態檔損毀", "Switch status file is corrupt");
+      label = label ? label + " · " + reason : reason;
+    }
+    updatedAt = status?.updated_at;
+    if (refreshAtDeadline && status?.outcome === "unknown" && status.deadline) {
+      const remaining = Date.parse(status.deadline) - Date.now();
+      if (Number.isFinite(remaining)) {
+        switchStatusTimer = window.setTimeout(() => void loadAccountSwitchStatus(false), Math.max(0, remaining) + 50);
+      }
+    }
+  } catch {
+    // A later refresh can recover the persisted outcome.
+  }
+  if (request !== switchStatusRequest) return;
+  const timestamp = updatedAt ? new Date(updatedAt).toLocaleString(document.documentElement.lang) : "";
+  elements.accountSwitchStatus.textContent = label && timestamp ? label + " (" + timestamp + ")" : label;
+}
+
+async function switchAccountWorkspace(target: string, label: string): Promise<void> {
+  if (!app) return;
+  setBusy(true);
+  try {
+    const result = (await app.callServerTool({
+      name: "switch_account_session",
+      arguments: { target },
+    }, { timeout: 250_000 })) as ToolResult;
+    if (result.isError) {
+      throw new Error(result.content?.find((item) => item.text)?.text ?? L("切換失敗", "Switch failed"));
+    }
+    const payload = result.structuredContent as Partial<AccountSessionSwitchResult> | undefined;
+    if (payload?.login_required) {
+      showNotice(payload.notice ?? L(`請在瀏覽器完成「${label}」的登入驗證`, `Complete browser sign-in for "${label}"`), false);
+    } else if (payload?.already_active) {
+      showNotice(payload.notice ?? L("指定工作區已啟用", "The requested workspace is already active"), false);
+    } else if (payload?.switched === true) {
+      showNotice(payload?.notice ?? L(`已切換至：${label}`, `Switched to: ${label}`), false);
+    } else {
+      showNotice(payload?.notice ?? L("切換結果未確認，請在 Codex 檢查", "Switch outcome unconfirmed; check in Codex"), true);
+    }
+    await loadAccountSessions(false);
+  } catch (error) {
+    showNotice(error instanceof Error ? L("切換帳號失敗：", "Account switch failed: ") + error.message : L("切換帳號失敗", "Account switch failed"), true);
+  } finally {
+    setBusy(false);
+    renderAccountSessions();
+    void loadAccountSwitchStatus();
+  }
 }
 
 function renderService(next: ManagementSnapshot): void {
@@ -909,7 +1107,9 @@ function showNotice(message: string, isError: boolean): void {
   }, isError ? 7000 : 4200);
 }
 
-elements.refreshButton.addEventListener("click", () => void callTool("get_auto_retry_status"));
+elements.refreshButton.addEventListener("click", () => {
+  void callTool("get_auto_retry_status").then(() => loadAccountSwitchStatus());
+});
 elements.rescanButton.addEventListener("click", () => {
   void callTool("rescan_interrupted_tasks");
   // The watchdog applies the rescan on its next scan; refresh shortly after.
@@ -945,6 +1145,10 @@ elements.delayIncrement.addEventListener("input", updatePromptState);
 elements.notificationsToggle.addEventListener("change", updatePromptState);
 elements.savePrompt.addEventListener("click", () => void callTool("set_retry_prompt", { prompt: elements.retryPrompt.value }));
 elements.saveSettings.addEventListener("click", () => void callTool("set_retry_settings", JSON.parse(currentSettings()) as Record<string, unknown>));
+elements.accountRefreshButton.addEventListener("click", () => {
+  void loadAccountSessions(true);
+  void loadAccountSwitchStatus();
+});
 
 refreshIcons();
 window.setInterval(updateCountdowns, 1000);
@@ -966,7 +1170,7 @@ if (new URLSearchParams(window.location.search).has("preview")) {
     .then(() => {
       const context = app?.getHostContext();
       if (context) handleHostContext(context);
-      return callTool("get_auto_retry_status");
+      return callTool("get_auto_retry_status").then(() => loadAccountSwitchStatus());
     })
     .catch((error) => showNotice(error instanceof Error ? error.message : L("連線失敗", "Connection failed"), true));
 }

@@ -49,6 +49,8 @@ type sharedServerState struct {
 	Version        string    `json:"version"`
 	StartedAt      time.Time `json:"started_at"`
 	LaunchMode     string    `json:"launch_mode,omitempty"`
+
+	ProcessCreationTime uint64 `json:"process_creation_time,omitempty"`
 }
 
 type sharedServerManager struct {
@@ -549,6 +551,7 @@ func (m *sharedServerManager) start(executable string) error {
 		Executable: executable, Owner: sharedServerOwner, Version: appVersion,
 		ExecutableHash: hash, MCPConfigHash: mcpConfigHash,
 		StartedAt: startedAt, LaunchMode: sharedServerLaunchMode,
+		ProcessCreationTime: accountFiletime(windows.NsecToFiletime(startedAt.UnixNano())),
 	}
 	if err := m.recordBackendJob(state, job); err != nil {
 		return errors.Join(err, stopUnpublishedBackend(job))

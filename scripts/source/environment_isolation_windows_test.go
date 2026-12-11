@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,12 @@ const liveTestEnvironmentPrefix = "CODEX_AUTO_RETRY_"
 // Even an interrupted test suite must never change the live Desktop route or
 // leave values behind in the live user environment.
 func TestMain(m *testing.M) {
+	if os.Getenv("CAR_ACCOUNT_CHILD") == "1" {
+		fmt.Println("ready")
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		os.Exit(0)
+	}
 	if os.Getenv("CODEX_AUTO_RETRY_OWNERSHIP_CHILD") == "1" {
 		runSharedOwnershipChild()
 		os.Exit(0)
@@ -39,6 +46,19 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, err)
 		}
 		os.Exit(1)
+	}
+	// All defaults (including session discovery) resolve inside the test tree.
+	// These are process-local variables, never user/system environment settings.
+	home, homeErr := os.MkdirTemp(os.TempDir(), "car-unit-home-")
+	if homeErr != nil {
+		fmt.Fprintln(os.Stderr, homeErr)
+		os.Exit(1)
+	}
+	for key, value := range map[string]string{"USERPROFILE": home, "CODEX_HOME": filepath.Join(home, ".codex"), "LOCALAPPDATA": filepath.Join(home, "local"), "APPDATA": filepath.Join(home, "roaming"), "CODEX_AUTO_RETRY_LIVE_ROLLOUT": "", "CODEX_AUTO_RETRY_WINDOW_SMOKE": ""} {
+		if err := os.Setenv(key, value); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 	id := fmt.Sprintf("%d_%d", os.Getpid(), time.Now().UnixNano())
 	sharedAppServerEnvironmentName = "CODEX_AUTO_RETRY_TEST_" + id
@@ -69,6 +89,9 @@ func TestMain(m *testing.M) {
 	writeUserEnvironment = func(name, value string) error { return restoreUserEnvironment(name, value, true) }
 	broadcastEnvironmentChange = func() {}
 	desktopRunningProbe = func() bool { return false }
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
+		codexDesktopRunning = func() bool { return false }
+	}
 	// Tests use the real default port, so never read live connections.
 	sharedServerHasClients = func(int, int) (bool, error) { return false, nil }
 
@@ -88,6 +111,10 @@ func TestMain(m *testing.M) {
 	if len(leaked) > 0 {
 		sort.Strings(leaked)
 		fmt.Fprintln(os.Stderr, "tests leaked values into the live HKCU\\Environment:", strings.Join(leaked, ", "))
+		code = 1
+	}
+	if err := os.RemoveAll(home); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		code = 1
 	}
 	os.Exit(code)
@@ -140,4 +167,40 @@ func TestPersistentProductionRouteCannotBePublished(t *testing.T) {
 			t.Fatal("production routing publication was not rejected")
 		}
 	}
+}
+
+func TestRealRegistryEnvironmentFunctionsUseScratchKey(t *testing.T) {
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" {
+		t.Skip("isolated CI runner required for scratch HKCU writes")
+	}
+	previous := userEnvironmentSubKey
+	key := fmt.Sprintf(`Software\CodexAutoRetryTest-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	userEnvironmentSubKey = key
+	t.Cleanup(func() {
+		userEnvironmentSubKey = previous
+		if err := registry.DeleteKey(registry.CURRENT_USER, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			t.Error(err)
+		}
+	})
+	const name = "scratch"
+	check := func(want string, present bool) {
+		t.Helper()
+		got, exists, err := readPersistentUserEnvironment(name)
+		if err != nil || got != want || exists != present {
+			t.Fatalf("registry scratch read: value=%q present=%v err=%v", got, exists, err)
+		}
+	}
+	check("", false)
+	if err := writePersistentUserEnvironment(name, "first"); err != nil {
+		t.Fatal(err)
+	}
+	check("first", true)
+	if err := restorePersistentUserEnvironment(name, "restored", true); err != nil {
+		t.Fatal(err)
+	}
+	check("restored", true)
+	if err := restorePersistentUserEnvironment(name, "", false); err != nil {
+		t.Fatal(err)
+	}
+	check("", false)
 }

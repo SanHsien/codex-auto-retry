@@ -85,24 +85,26 @@ type ManagementSnapshot struct {
 }
 
 type managementService struct {
-	dataDir     string
-	configPath  string
-	controlPath string
-	commandDir  string
-	statePath   string
-	statusPath  string
-	mu          sync.Mutex
-	stateCache  stateSnapshotCache
+	dataDir      string
+	configPath   string
+	controlPath  string
+	commandDir   string
+	statePath    string
+	statusPath   string
+	mu           sync.Mutex
+	stateCache   stateSnapshotCache
+	accountHooks accountSwitchHooks
 }
 
 func newManagementService(dataDir string) *managementService {
 	return &managementService{
-		dataDir:     dataDir,
-		configPath:  filepath.Join(dataDir, "config.json"),
-		controlPath: filepath.Join(dataDir, "control.json"),
-		commandDir:  filepath.Join(dataDir, "commands"),
-		statePath:   filepath.Join(dataDir, "state.json"),
-		statusPath:  filepath.Join(dataDir, "status.json"),
+		dataDir:      dataDir,
+		configPath:   filepath.Join(dataDir, "config.json"),
+		controlPath:  filepath.Join(dataDir, "control.json"),
+		commandDir:   filepath.Join(dataDir, "commands"),
+		statePath:    filepath.Join(dataDir, "state.json"),
+		statusPath:   filepath.Join(dataDir, "status.json"),
+		accountHooks: defaultAccountSwitchHooks(dataDir),
 	}
 }
 
@@ -636,4 +638,40 @@ func stoppedRetryIsVisible(thread ThreadState, now time.Time) bool {
 		return true
 	}
 	return now.Sub(stopped.StoppedAt) <= window
+}
+
+func (m *managementService) listAccountSessions(ctx context.Context, refresh bool) (AccountSessionListResult, error) {
+	config, err := loadOrCreateConfig(m.configPath)
+	if err != nil {
+		return AccountSessionListResult{Available: false, Reason: "config_unavailable", Sessions: []AccountSession{}}, err
+	}
+	if !config.SharedAppServerEnabled {
+		return AccountSessionListResult{Available: false, Reason: "shared_app_server_disabled", Sessions: []AccountSession{}}, nil
+	}
+	endpoint, err := sharedAppServerEndpoint(config.SharedAppServerPort)
+	if err != nil {
+		return AccountSessionListResult{Available: false, Reason: "invalid_shared_port", Sessions: []AccountSession{}}, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, accountListTimeout)
+	defer cancel()
+	verify, err := m.accountHooks.owned(callCtx, config, false)
+	if errors.Is(err, errAccountBackendRestartRequired) {
+		return AccountSessionListResult{
+			Reason: accountBackendRestartReason, Notice: errAccountBackendRestartRequired.Error(), Sessions: []AccountSession{},
+		}, nil
+	}
+	if err != nil {
+		return AccountSessionListResult{Reason: "ownership_unverified", Sessions: []AccountSession{}}, accountSwitchError("無法驗證共用後端身分", "Cannot verify shared backend ownership")
+	}
+	result, err := listAccountSessionsRPC(callCtx, endpoint, refresh, verify)
+	if err != nil {
+		return result, err
+	}
+	return prepareAccountTargets(result)
+}
+
+func (m *managementService) switchAccountSession(ctx context.Context, sessionID, accountID string) (AccountSessionSwitchResult, error) {
+	return m.runAccountSwitch(ctx, func(choice accountWorkspaceChoice) bool {
+		return choice.SessionID == sessionID && choice.AccountID == accountID
+	}, nil)
 }

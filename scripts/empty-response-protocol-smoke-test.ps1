@@ -1,9 +1,12 @@
 [CmdletBinding()]
-param()
+param([string]$CodexBinary)
 
 $ErrorActionPreference = 'Stop'
 
 function Find-CodexBinary {
+    if ($CodexBinary) {
+        return (Get-Item -LiteralPath $CodexBinary -ErrorAction Stop).FullName
+    }
     $npmRoot = Join-Path $env:APPDATA 'npm\node_modules\@openai\codex'
     if (Test-Path -LiteralPath $npmRoot) {
         $candidate = Get-ChildItem -LiteralPath $npmRoot -Recurse -Filter 'codex.exe' -File -ErrorAction SilentlyContinue |
@@ -234,10 +237,15 @@ function assert(condition, message) {
       RealAccountOrProviderUsed: false,
     }));
   } finally {
-    if (app && app.exitCode === null) {
+    if (app && app.exitCode === null && app.signalCode === null) {
+      const exited = new Promise(resolve => app.once('exit', () => resolve(true)));
       app.stdin.end();
-      await Promise.race([new Promise(resolve => app.once('exit', resolve)), delay(1500)]);
-      if (app.exitCode === null) app.kill();
+      if (!(await Promise.race([exited, delay(3000)]))) {
+        app.kill();
+        if (!(await Promise.race([exited, delay(5000)]))) {
+          throw new Error('Isolated Codex app-server did not exit before cleanup.');
+        }
+      }
     }
     if (server) await new Promise(resolve => server.close(resolve));
     await delay(100);
@@ -246,7 +254,7 @@ function assert(condition, message) {
     if (!resolvedHome.startsWith(safePrefix) || !path.basename(resolvedHome).startsWith('codex-empty-response-protocol-')) {
       throw new Error(`Refusing to clean unsafe test path: ${resolvedHome}`);
     }
-    fs.rmSync(resolvedHome, { recursive: true, force: true });
+    fs.rmSync(resolvedHome, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   }
 })().catch(error => {
   console.error(error.stack || String(error));

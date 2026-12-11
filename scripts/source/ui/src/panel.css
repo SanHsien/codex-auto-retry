@@ -835,3 +835,36 @@ textarea:disabled {
   align-items: center;
   gap: 8px;
 }
+
+.account-switch-row {
+  align-items: flex-start;
+}
+
+.account-workspace-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.workspace-pill {
+  border: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.workspace-pill.is-active {
+  background: var(--panel-positive-soft, rgba(85, 184, 137, 0.2));
+  border-color: var(--panel-positive, #55b889);
+  color: var(--panel-positive, #55b889);
+  font-weight: 600;
+  cursor: default;
+}
+
+.workspace-pill:disabled {
+  opacity: 0.7;
+}

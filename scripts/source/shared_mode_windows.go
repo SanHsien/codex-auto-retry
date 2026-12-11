@@ -707,7 +707,8 @@ func restorePersistentUserEnvironment(name, value string, present bool) error {
 	return nil
 }
 
-const userEnvironmentSubKey = `Environment`
+// Tests redirect the native registry functions to a scratch key.
+var userEnvironmentSubKey = `Environment`
 
 // broadcastEnvironmentChange is replaceable so tests do not notify every
 // top-level window about scratch-key changes.

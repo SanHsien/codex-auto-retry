@@ -89,6 +89,42 @@ func TestRestoreTrayIconDoesNotRefreshAfterAddFailure(t *testing.T) {
 	}
 }
 
+func TestTraySafeLaunchNoticeOncePerRestartRequiredEpisode(t *testing.T) {
+	app := &trayApp{}
+	snapshot := ManagementSnapshot{
+		Running: true, ControllerState: "codex_restart_required",
+	}
+	if app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("notifications are disabled")
+	}
+	snapshot.ShowNotifications = true
+	snapshot.Running = false
+	if app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("stale heartbeat triggered a notice")
+	}
+	snapshot.Running = true
+	if !app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("first live snapshot should notify even without stopped retries")
+	}
+	if app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("repeated snapshot triggered another notice")
+	}
+	snapshot.Running = false
+	app.shouldNotifySafeLaunch(snapshot)
+	snapshot.Running = true
+	if app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("stale heartbeat reset the notice")
+	}
+	snapshot.ControllerState = "ready"
+	if app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("shared backend is ready")
+	}
+	snapshot.ControllerState = "codex_restart_required"
+	if !app.shouldNotifySafeLaunch(snapshot) {
+		t.Fatal("new restart-required episode should notify")
+	}
+}
+
 func TestGoalEmptyResponseStoppedCount(t *testing.T) {
 	retries := []ManagedRetry{
 		{State: "stopped", StopReason: goalEmptyResponseStopReason},

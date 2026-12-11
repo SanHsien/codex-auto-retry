@@ -2,9 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -53,15 +62,181 @@ type threadControlInput struct {
 	ThreadID string `json:"thread_id" jsonschema:"Codex task identifier from the current retry queue"`
 }
 
+type switchAccountSessionInput struct {
+	Target string `json:"target" jsonschema:"opaque target from the current list_account_sessions tool"`
+}
+
+type mcpAccountWorkspace struct {
+	Target string `json:"target"`
+	Label  string `json:"label"`
+	Kind   string `json:"kind,omitempty"`
+	Active bool   `json:"active"`
+}
+
+type mcpAccountSession struct {
+	Label      string                `json:"label"`
+	Workspaces []mcpAccountWorkspace `json:"workspaces"`
+}
+
+type mcpAccountListResult struct {
+	Available bool                `json:"available"`
+	Reason    string              `json:"reason,omitempty"`
+	Notice    string              `json:"notice,omitempty"`
+	Sessions  []mcpAccountSession `json:"sessions"`
+}
+
+type mcpAccountSwitchResult struct {
+	Switched      bool   `json:"switched"`
+	LoginRequired bool   `json:"login_required"`
+	AlreadyActive bool   `json:"already_active,omitempty"`
+	Notice        string `json:"notice,omitempty"`
+}
+
+func mcpAccountTarget(key []byte, sessionID, accountID string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(sessionID + "\x00" + accountID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// Two minutes covers choosing a workspace. Native confirmation has its own
+// timeout and starts after the handle is consumed.
+const mcpAccountTargetTTL = 2 * time.Minute
+
+var errAccountTargetExpired = accountSwitchError("切換代號無效，請重新整理清單", "Invalid switch handle; refresh the list")
+
+type mcpAccountTargetBatch struct {
+	key     [32]byte
+	list    [32]byte
+	expires time.Time
+	unused  map[string]struct{}
+}
+
+type mcpAccountTargets struct {
+	mu      sync.Mutex
+	current *mcpAccountTargetBatch
+}
+
+func accountListFingerprint(list AccountSessionListResult) [32]byte {
+	// The typed list contains only strings, booleans and slices.
+	data, _ := json.Marshal(list)
+	return sha256.Sum256(data)
+}
+
+func (targets *mcpAccountTargets) issue(list AccountSessionListResult, now time.Time) (mcpAccountListResult, error) {
+	targets.mu.Lock()
+	defer targets.mu.Unlock()
+	targets.current = nil
+	if !list.Available {
+		return publicAccountList(nil, list), nil
+	}
+	batch := &mcpAccountTargetBatch{
+		list: accountListFingerprint(list), expires: now.Add(mcpAccountTargetTTL), unused: make(map[string]struct{}),
+	}
+	if _, err := rand.Read(batch.key[:]); err != nil {
+		return mcpAccountListResult{}, accountSwitchError("無法產生切換代號", "Cannot generate switch handles")
+	}
+	result := publicAccountList(batch.key[:], list)
+	for _, session := range result.Sessions {
+		for _, ws := range session.Workspaces {
+			batch.unused[ws.Target] = struct{}{}
+		}
+	}
+	targets.current = batch
+	return result, nil
+}
+
+func (targets *mcpAccountTargets) consume(target string, now time.Time) *mcpAccountTargetBatch {
+	targets.mu.Lock()
+	defer targets.mu.Unlock()
+	batch := targets.current
+	if batch == nil || !now.Before(batch.expires) {
+		return nil
+	}
+	if _, ok := batch.unused[target]; !ok {
+		return nil
+	}
+	delete(batch.unused, target)
+	return batch
+}
+
+func (targets *mcpAccountTargets) validate(batch *mcpAccountTargetBatch, list AccountSessionListResult) bool {
+	targets.mu.Lock()
+	defer targets.mu.Unlock()
+	if targets.current != batch {
+		return false
+	}
+	if batch.list != accountListFingerprint(list) {
+		targets.current = nil
+		return false
+	}
+	return true
+}
+
+func publicAccountList(key []byte, list AccountSessionListResult) mcpAccountListResult {
+	result := mcpAccountListResult{
+		Available: list.Available, Reason: list.Reason, Notice: list.Notice, Sessions: make([]mcpAccountSession, 0, len(list.Sessions)),
+	}
+	for i, session := range list.Sessions {
+		publicSession := mcpAccountSession{
+			Label: fmt.Sprintf("帳號 / Account %d", i+1), Workspaces: make([]mcpAccountWorkspace, 0, len(session.Workspaces)),
+		}
+		for j, ws := range session.Workspaces {
+			publicSession.Workspaces = append(publicSession.Workspaces, mcpAccountWorkspace{
+				Target: mcpAccountTarget(key, session.SessionID, ws.AccountID),
+				Label:  fmt.Sprintf("工作區 / Workspace %d", j+1), Kind: publicAccountKind(ws.Kind), Active: ws.Active,
+			})
+		}
+		result.Sessions = append(result.Sessions, publicSession)
+	}
+	return result
+}
+
+func managementMCPTransport(reader io.ReadCloser, writer io.Writer, cancel context.CancelFunc) mcp.Transport {
+	// Keep the SDK's native IO connection so it still receives the negotiated
+	// session state. Watch the streams underneath it for peer disconnects.
+	return &mcp.IOTransport{
+		Reader: managementMCPReader{ReadCloser: reader, cancel: cancel},
+		Writer: managementMCPWriter{Writer: writer, cancel: cancel},
+	}
+}
+
+type managementMCPReader struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (r managementMCPReader) Read(buffer []byte) (int, error) {
+	n, err := r.ReadCloser.Read(buffer)
+	if err != nil {
+		r.cancel()
+	}
+	return n, err
+}
+
+type managementMCPWriter struct {
+	io.Writer
+	cancel context.CancelFunc
+}
+
+func (w managementMCPWriter) Write(buffer []byte) (int, error) {
+	n, err := w.Writer.Write(buffer)
+	if err != nil {
+		w.cancel()
+	}
+	return n, err
+}
+
+func (managementMCPWriter) Close() error { return nil } // stdout is borrowed
+
 func runManagementMCP(dataDir string) error {
 	service := newManagementService(dataDir)
-	server := newManagementMCPServer(service)
 	config, err := loadOrCreateConfig(filepath.Join(dataDir, "config.json"))
 	if err != nil {
 		config = defaultConfig()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	server := newManagementMCPServer(service, ctx, nil)
 	memoryTriggered := make(chan memorySample, 1)
 	guard := newProcessMemoryGuard(config.MemoryLimitMB, memoryCheckInterval, nil, nil, func(sample memorySample) {
 		appendMemoryGuardLog(dataDir, "mcp", sample, config.MemoryLimitMB)
@@ -72,7 +247,12 @@ func runManagementMCP(dataDir string) error {
 		cancel()
 	})
 	go guard.Run(ctx)
-	err = server.Run(ctx, &mcp.StdioTransport{})
+	err = server.Run(ctx, managementMCPTransport(os.Stdin, os.Stdout, cancel))
+	cancel()
+	// A sent switch has a detached, bounded response window. Keep the process
+	// alive until that window and the persisted outcome are settled.
+	accountSwitchMutex.Lock()
+	accountSwitchMutex.Unlock()
 	select {
 	case sample := <-memoryTriggered:
 		showMemoryLimitAlert(sample, config.MemoryLimitMB)
@@ -84,12 +264,12 @@ func runManagementMCP(dataDir string) error {
 	return nil
 }
 
-func newManagementMCPServer(service *managementService) *mcp.Server {
+func newManagementMCPServer(service *managementService, serviceCtx context.Context, options *mcp.ServerOptions) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "codex-auto-retry",
 		Title:   "Codex Auto Retry",
 		Version: appVersion,
-	}, nil)
+	}, options)
 
 	server.AddResource(&mcp.Resource{
 		Meta:        managementResourceMeta(),
@@ -242,6 +422,65 @@ func newManagementMCPServer(service *managementService) *mcp.Server {
 		return nil, snapshot, err
 	})
 
+	var accountTargets mcpAccountTargets
+
+	mcp.AddTool(server, &mcp.Tool{
+		Meta:        accountToolMeta(),
+		Name:        "get_account_switch_status",
+		Title:       "上次帳號切換結果 / Last account switch outcome",
+		Description: "讀取最新的帳號切換紀錄 / Read the latest account switch record.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false)},
+	}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, accountSwitchStatus, error) {
+		return nil, service.readAccountSwitchStatus(), nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Meta:        accountToolMeta(),
+		Name:        "list_account_sessions",
+		Title:       "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces",
+		Description: "從共用 Codex 後端查詢目前可用的個人帳號與商務工作區清單。 / Query available personal and business workspaces from the shared Codex backend.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false), Title: "檢視 Codex 帳號與工作區 / List Codex accounts & workspaces"},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyToolInput) (*mcp.CallToolResult, mcpAccountListResult, error) {
+		result, err := service.listAccountSessions(ctx, true)
+		if err != nil {
+			_, _ = accountTargets.issue(AccountSessionListResult{}, time.Now())
+			return nil, mcpAccountListResult{}, accountSwitchError("無法讀取帳號清單", "Cannot list accounts")
+		}
+		public, err := accountTargets.issue(result, time.Now())
+		return nil, public, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Meta:        accountToolMeta(),
+		Name:        "switch_account_session",
+		Title:       "切換 Codex 帳號或工作區 / Switch Codex account or workspace",
+		Description: "透過共用 Codex 後端在個人帳號與商務工作區之間切換。 / Switch between personal and business workspaces through the shared Codex backend.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPointer(true), IdempotentHint: false, OpenWorldHint: boolPointer(true), Title: "切換 Codex 帳號或工作區 / Switch Codex account or workspace"},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input switchAccountSessionInput) (*mcp.CallToolResult, mcpAccountSwitchResult, error) {
+		// The SDK deliberately removes the connection context's cancellation.
+		// Tie the switch directly to transport lifetime and to request cancellation.
+		switchCtx, cancel := context.WithCancel(serviceCtx)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		if ctx.Err() != nil {
+			cancel()
+		}
+		batch := accountTargets.consume(input.Target, time.Now())
+		if batch == nil {
+			return nil, mcpAccountSwitchResult{}, errAccountTargetExpired
+		}
+		result, err := service.runAccountSwitch(switchCtx, func(choice accountWorkspaceChoice) bool {
+			return hmac.Equal([]byte(input.Target), []byte(mcpAccountTarget(batch.key[:], choice.SessionID, choice.AccountID)))
+		}, func(list AccountSessionListResult) bool {
+			return accountTargets.validate(batch, list)
+		})
+		return nil, mcpAccountSwitchResult{
+			Switched: result.Switched, LoginRequired: result.LoginRequired, AlreadyActive: result.AlreadyActive,
+			Notice: result.Notice,
+		}, err
+	})
+
 	return server
 }
 
@@ -255,6 +494,15 @@ func managementToolMeta() mcp.Meta {
 		"openai/outputTemplate":   managementResourceURI,
 		"openai/widgetAccessible": true,
 	}
+}
+
+func accountToolMeta() mcp.Meta {
+	meta := managementToolMeta()
+	meta["ui"].(map[string]any)["visibility"] = []string{"app"}
+	// OpenAI compatibility field: private hides model access, while
+	// widgetAccessible keeps same-server app calls available.
+	meta["openai/visibility"] = "private"
+	return meta
 }
 
 func managementResourceMeta() mcp.Meta {

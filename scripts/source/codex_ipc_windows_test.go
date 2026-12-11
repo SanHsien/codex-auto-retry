@@ -54,13 +54,14 @@ func TestCodexIPCRequestIDsAreDistinct(t *testing.T) {
 }
 
 func TestOfficialIPCProbeAgainstLiveRouterWhenAvailable(t *testing.T) {
-	if os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
-		t.Skip("set CODEX_AUTO_RETRY_LIVE_PROBES=1 to probe the live desktop router")
+	if os.Getenv("CODEX_AUTO_RETRY_CI_NATIVE_PROBES") != "1" && os.Getenv("CODEX_AUTO_RETRY_LIVE_PROBES") != "1" {
+		t.Skip("enable native probes on isolated CI or explicitly opt in to live probes")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ready, err := (&windowsOfficialDesktopIPC{}).Available(ctx)
-	if err != nil || !ready {
-		t.Skipf("Codex official IPC router is not running: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Logf("official IPC router available: %v", ready)
 }

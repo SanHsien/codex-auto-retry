@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([string]$CodexBinary)
 
 $ErrorActionPreference = 'Stop'
 $testRoot = Join-Path $env:TEMP ("codex-auto-retry-protocol-" + [guid]::NewGuid().ToString('N'))
@@ -7,6 +7,9 @@ $testHome = Join-Path $testRoot 'codex-home'
 $process = $null
 
 function Find-CodexBinary {
+    if ($CodexBinary) {
+        return (Get-Item -LiteralPath $CodexBinary -ErrorAction Stop).FullName
+    }
     $npmRoot = Join-Path $env:APPDATA 'npm\node_modules\@openai\codex'
     if (Test-Path -LiteralPath $npmRoot) {
         $candidate = Get-ChildItem -LiteralPath $npmRoot -Recurse -Filter 'codex.exe' -File -ErrorAction SilentlyContinue |

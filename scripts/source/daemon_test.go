@@ -576,7 +576,7 @@ func TestStateWriteFailureDoesNotStopWatchdog(t *testing.T) {
 	writes := 0
 	d.writeState = func(string, any) error {
 		writes++
-		if writes == 1 {
+		if writes <= 2 {
 			return errors.New("sharing violation")
 		}
 		return nil
@@ -591,7 +591,7 @@ func TestStateWriteFailureDoesNotStopWatchdog(t *testing.T) {
 	if err := d.tick(context.Background(), now.Add(time.Second)); err != nil {
 		t.Fatalf("recovered state write stopped the watchdog: %v", err)
 	}
-	if writes != 2 || d.lastError != "" {
+	if writes != 4 || d.lastError != "" {
 		t.Fatalf("state persistence did not recover on the next tick: writes=%d last_error=%q", writes, d.lastError)
 	}
 }
@@ -1643,4 +1643,34 @@ func emptyCompletionScannedEvent(threadID, turnID string, completedAt time.Time)
 			FinalKnown: true, FinalPresent: false,
 		},
 	}
+}
+
+func TestDaemonPersistsPendingBeforeSlowProbe(t *testing.T) {
+	config := isolatedConfig(t.TempDir())
+	runner := &probeBeforeDispatchRunner{fakeResumeRunner: successfulRunner()}
+	d := newTestDaemon(t, config, runner)
+	now := time.Now().UTC()
+	id := "pending-test"
+	d.state.Threads[id] = ThreadState{Pending: &PendingRetry{DueAt: now.Add(time.Hour)}}
+	probed := false
+	runner.check = func() {
+		probed = true
+		saved, err := loadState(d.statePath)
+		if err != nil || saved.Threads[id].Pending == nil {
+			t.Error("slow probe ran before pending state was saved")
+		}
+	}
+	if err := d.tick(context.Background(), now); err != nil || !probed {
+		t.Fatalf("probe=%v tick=%v", probed, err)
+	}
+}
+
+type probeBeforeDispatchRunner struct {
+	*fakeResumeRunner
+	check func()
+}
+
+func (r *probeBeforeDispatchRunner) SharedBackendMemory(context.Context) (memorySample, error) {
+	r.check()
+	return memorySample{}, nil
 }

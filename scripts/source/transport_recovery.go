@@ -8,6 +8,21 @@ func (d *daemon) recordControllerSuccessLocked() {
 	}
 }
 
+// Check at the first possible reopening time so account switching also blocks
+// retries whose recovery window has not opened yet.
+func canStillReopenTransportRetry(thread ThreadState, now time.Time) bool {
+	if thread.Stopped == nil {
+		return false
+	}
+	if start := recoveryWindowStart(thread); start.After(now) {
+		now = start
+	}
+	if thread.Stopped.FailedAt.After(now) {
+		now = thread.Stopped.FailedAt
+	}
+	return canReopenTransportRetry(thread, now)
+}
+
 // Only a known pre-dispatch stop may rejoin an automatic chain. Ambiguous
 // dispatch failures, user stops and exhausted budgets always require review.
 func canReopenTransportRetry(thread ThreadState, now time.Time) bool {
