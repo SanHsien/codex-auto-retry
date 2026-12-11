@@ -11,7 +11,7 @@ English | [繁體中文](CHANGELOG.md)
 ## [Unreleased]
 
 ### Fixed
-- **Safe Codex launch**: Once the daemon reports that the shared backend is prepared, the launcher retries verification within the existing 44-second budget. This avoids a second recovery request that could restart the backend after a transient verification failure. `desktop-launch.json` retains the route checks and daemon reply for each attempt. The launcher uses the official backend if verification still fails.
+- **Safe Codex launch**: Once the daemon reports that the shared backend is prepared, the launcher retries verification within the existing 44-second budget. This avoids a second recovery request that could restart the backend after a transient verification failure. Windows PowerShell 5.1 started from PowerShell 7 no longer fails to verify the shared backend executable because it inherited the PowerShell 7 module path; this made every safe launch fall back to the official backend. `desktop-launch.json` retains the route checks and daemon reply for each attempt. The launcher uses the official backend if verification still fails.
 
 ## [1.4.0] - 2026-12-11
 

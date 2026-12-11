@@ -84,6 +84,37 @@ function Test-CodexAutoRetryTcpEndpoint {
     }
 }
 
+function Get-CodexAutoRetryFileSha256 {
+    # Hash with .NET so the check never depends on module autoloading (see Repair-CodexAutoRetryModulePath).
+    param([string]$Path)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+function Get-CodexAutoRetryWindowsPowerShellModulePath {
+    # Windows PowerShell 5.1 started from PowerShell 7 through Start-Process inherits the PowerShell 7 module
+    # directories first; 5.1 then fails to autoload Microsoft.PowerShell.Utility and Get-FileHash and similar
+    # cmdlets are missing (live on 2026-12-11). Drop only PowerShell 7 module directories.
+    param([string]$ModulePath)
+    $kept = foreach ($entry in ([string]$ModulePath -split ';')) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        $trimmed = $entry.TrimEnd('\')
+        if ($trimmed -match '\\PowerShell\\(7[^\\]*\\)?Modules$' -and $trimmed -notmatch '\\WindowsPowerShell\\') { continue }
+        if ($trimmed -match '\\microsoft\.powershell_[^\\]+\\Modules$') { continue }
+        $entry
+    }
+    return (@($kept) -join ';')
+}
+
+function Repair-CodexAutoRetryModulePath {
+    if ($PSVersionTable.PSEdition -ne 'Desktop') { return }
+    $env:PSModulePath = Get-CodexAutoRetryWindowsPowerShellModulePath $env:PSModulePath
+}
+
 function Get-CodexAutoRetrySharedServerStatus {
     param(
         [AllowNull()]$State,
@@ -107,7 +138,7 @@ function Get-CodexAutoRetrySharedServerStatus {
         if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
             return [pscustomobject][ordered]@{ Status = 'invalid'; Reason = 'executable_missing'; PID = $processId; Endpoint = $endpoint }
         }
-        try { $actualHash = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant() }
+        try { $actualHash = Get-CodexAutoRetryFileSha256 -Path $executable }
         catch { return [pscustomobject][ordered]@{ Status = 'unknown'; Reason = 'executable_hash_unavailable'; PID = $processId; Endpoint = $endpoint } }
         if ($actualHash -ne $recordedHash) {
             return [pscustomobject][ordered]@{ Status = 'invalid'; Reason = 'executable_hash_mismatch'; PID = $processId; Endpoint = $endpoint }

@@ -10,6 +10,7 @@ param(
 Set-StrictMode -Version 2
 . (Join-Path $PSScriptRoot 'shared-server-status.ps1')
 . (Join-Path $PSScriptRoot 'path-safety.ps1')
+Repair-CodexAutoRetryModulePath
 
 function Read-CodexLaunchJson {
     param([string]$Path)

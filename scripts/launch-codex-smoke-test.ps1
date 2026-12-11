@@ -220,6 +220,32 @@ try {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Assert-LaunchTest (-not (Test-CodexLaunchWebSocket $refusedEndpoint)) 'real refused endpoint fails'
     Assert-LaunchTest ($clock.Elapsed.TotalSeconds -lt 5) 'real handshake bounded'
+    $mixedPath = 'C:\Users\u\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;C:\Program Files\PowerShell\7\Modules;' +
+        'c:\program files\windowsapps\microsoft.powershell_7.7.1.0_x64__8wekyb3d8bbwe\Modules;C:\Users\u\Documents\WindowsPowerShell\Modules;' +
+        'C:\Program Files\WindowsPowerShell\Modules;C:\WINDOWS\system32\WindowsPowerShell\v1.0\Modules;D:\Custom\Modules'
+    Assert-LaunchTest ((Get-CodexAutoRetryWindowsPowerShellModulePath $mixedPath) -eq
+        ('C:\Users\u\Documents\WindowsPowerShell\Modules;C:\Program Files\WindowsPowerShell\Modules;' +
+        'C:\WINDOWS\system32\WindowsPowerShell\v1.0\Modules;D:\Custom\Modules')) 'only PowerShell 7 module paths are dropped for 5.1'
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $windowsPowerShell) -and $pwsh) {
+        # A launcher started from PowerShell 7 inherits its module path; hashing must still work there.
+        $pwshModules = Join-Path (Split-Path -Parent $pwsh.Source) 'Modules'
+        $probe = Join-Path $root 'module-path-probe.ps1'
+        $probeOut = Join-Path $root 'module-path-probe.txt'
+        [IO.File]::WriteAllText($probe, ("Set-StrictMode -Version 2`r`n. '" + (Join-Path $PSScriptRoot 'launch-codex.ps1') +
+            "'`r`ntry { [IO.File]::WriteAllText('" + $probeOut + "', [string](Get-FileHash -LiteralPath `$PSCommandPath -Algorithm SHA256).Hash) }" +
+            " catch { [IO.File]::WriteAllText('" + $probeOut + "', 'ERR') }"), (New-Object Text.UTF8Encoding($true)))
+        $savedModulePath = $env:PSModulePath
+        try {
+            $env:PSModulePath = $pwshModules + ';' + $savedModulePath
+            Start-Process -FilePath $windowsPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probe) -WindowStyle Hidden -Wait
+        } finally { $env:PSModulePath = $savedModulePath }
+        Assert-LaunchTest ((Test-Path -LiteralPath $probeOut) -and ((Get-Content -LiteralPath $probeOut -Raw) -match '^[0-9A-F]{64}$')) 'launcher started with PowerShell 7 module path can still hash'
+    }
+    $hashFile = Join-Path $root 'hash-target.bin'
+    [IO.File]::WriteAllBytes($hashFile, [byte[]](1, 2, 3))
+    Assert-LaunchTest ((Get-CodexAutoRetryFileSha256 $hashFile) -eq '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81') 'executable hash needs no cmdlet module'
     [pscustomobject]@{ Status = 'safe launcher verified'; Checks = $script:checks; RealCodexLaunched = $false }
 } finally {
     $env:CODEX_APP_SERVER_WS_URL = $originalEndpoint
