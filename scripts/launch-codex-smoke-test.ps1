@@ -25,13 +25,14 @@ function Get-CimInstance { param($ClassName, $Filter, $ErrorAction)
 }
 function Get-AppxPackage { param($Name, $ErrorAction) return $script:mockPackages }
 function Get-CodexAutoRetrySharedServerStatus { param($State, $ExpectedPort)
-    return [pscustomobject]@{ Status = $script:sharedStatus; Endpoint = 'ws://127.0.0.1:49622' }
+    if ($null -eq $State) { return [pscustomobject]@{ Status = 'missing'; Reason = 'state_missing'; Endpoint = $null } }
+    return [pscustomobject]@{ Status = $script:sharedStatus; Reason = 'fixture'; Endpoint = 'ws://127.0.0.1:49622' }
 }
 function Test-CodexLaunchWebSocket { param($Endpoint) return $script:handshake }
 try {
     $status = [pscustomobject]@{ desktop_launch_mode = 'process_scoped'; running = $true; pid = 123;
         started_at = [DateTimeOffset]::UtcNow.ToString('o'); last_scan_at = [DateTimeOffset]::UtcNow.ToString('o') }
-    $config = @{ shared_app_server_enabled = $true; shared_app_server_port = 49622 }
+    $config = @{ shared_app_server_enabled = $true; shared_app_server_requested = $true; shared_app_server_port = 49622 }
     Write-Fixture 'config.json' $config
     Assert-LaunchTest ((Get-CodexLaunchRoute $root).Mode -eq 'official') 'missing status falls back'
     Write-Fixture 'status.json' @{ running = $true }
@@ -95,6 +96,78 @@ try {
     $refused = $false
     try { Assert-CodexDesktopStopped $desktopExe } catch { $refused = $true }
     Assert-LaunchTest $refused 'unknown desktop identity rejected'
+
+    $script:mockDesktop = @()
+    $status | Add-Member -NotePropertyName shared_app_server_requested -NotePropertyValue $true
+    $requestPath = Join-Path $root 'shared-recovery-request.json'
+    $backendPath = Join-Path $root 'shared-server.json'
+    foreach ($gate in @('shared_not_verified', 'worker_not_fresh', 'shared_handshake_failed')) {
+        Remove-Item -LiteralPath $backendPath -Force -ErrorAction SilentlyContinue
+        $status.last_scan_at = [DateTimeOffset]::UtcNow.ToString('o')
+        Write-Fixture 'status.json' $status
+        $script:requestCount = 0
+        $script:fakeTick = 0
+        & {
+            function Start-Sleep { param([int]$Milliseconds)
+                $script:fakeTick++
+                $request = Read-CodexLaunchJson $requestPath
+                if ($null -ne $request) {
+                    $script:requestCount++
+                    Remove-Item -LiteralPath $requestPath -Force
+                    if ($script:requestCount -eq 1) {
+                        if ($gate -eq 'worker_not_fresh') {
+                            $status.last_scan_at = [DateTimeOffset]::UtcNow.AddSeconds(-16).ToString('o')
+                            Write-Fixture 'status.json' $status
+                        }
+                        if ($gate -eq 'shared_handshake_failed') {
+                            Write-Fixture 'shared-server.json' @{ fixture = $true }
+                            $script:handshake = $false
+                        }
+                    }
+                    Write-Fixture 'shared-recovery-result.json' @{ id = $request.id; reason = 'prepared' }
+                }
+                if ($script:fakeTick -eq 2) {
+                    $status.last_scan_at = [DateTimeOffset]::UtcNow.ToString('o')
+                    Write-Fixture 'status.json' $status
+                    Write-Fixture 'shared-server.json' @{ fixture = $true }
+                    $script:handshake = $true
+                }
+            }
+            $attempts = [Collections.Generic.List[object]]::new()
+            $route = Invoke-CodexLaunchRecovery $root $desktopExe $attempts
+            Assert-LaunchTest ($script:requestCount -eq 1 -and $route.Mode -eq 'shared') "prepared then $gate settles with one request (requests=$script:requestCount, route=$($route.Reason))"
+            $record = Read-CodexLaunchJson (Join-Path $root 'desktop-launch.json')
+            $attempt = $record.recovery_attempts[0]
+            Assert-LaunchTest ($record.reason -eq 'recovery_attempt_1' -and $attempt.route_reason -eq $gate -and $attempt.worker_reason -eq 'prepared') "checked record captures $gate"
+            if ($gate -eq 'shared_not_verified') {
+                Assert-LaunchTest ($attempt.route_detail -eq 'state_missing') 'checked record preserves shared verifier reason'
+            }
+            Write-CodexLaunchResult $root $route.Mode $route.Reason 'launch_requested' $route.Detail $attempts
+            $record = Read-CodexLaunchJson (Join-Path $root 'desktop-launch.json')
+            Assert-LaunchTest ($record.reason -eq 'verified' -and $record.recovery_attempts[0].route_reason -eq $gate) "final record preserves $gate"
+        }
+    }
+    $attempts = [Collections.Generic.List[object]]::new()
+    $route = Invoke-CodexLaunchRecovery $root $desktopExe $attempts
+    Assert-LaunchTest ($route.Mode -eq 'shared' -and $attempts.Count -eq 0 -and -not (Test-Path -LiteralPath $requestPath)) 'healthy route reuses shared backend without recovery'
+
+    Remove-Item -LiteralPath $backendPath -Force
+    & {
+        function Start-Sleep { param([int]$Milliseconds)
+            $request = Read-CodexLaunchJson $requestPath
+            $reason = if ($attempts.Count -eq 0) { 'worker_busy' } else { 'manual_recovery_required' }
+            Remove-Item -LiteralPath $requestPath -Force
+            Write-Fixture 'shared-recovery-result.json' @{ id = $request.id; reason = $reason }
+        }
+        $route = Invoke-CodexLaunchRecovery $root $desktopExe $attempts
+        Write-CodexLaunchResult $root $route.Mode $route.Reason 'launch_requested' $route.Detail $attempts
+        $record = Read-CodexLaunchJson (Join-Path $root 'desktop-launch.json')
+        Assert-LaunchTest ($record.mode -eq 'official' -and $record.route_detail -eq 'state_missing') 'unverified route remains official'
+        Assert-LaunchTest ($record.recovery_attempts.Count -eq 2 -and
+            $record.recovery_attempts[0].reason -eq 'recovery_attempt_1' -and $record.recovery_attempts[0].worker_reason -eq 'worker_busy' -and
+            $record.recovery_attempts[1].reason -eq 'recovery_attempt_2' -and $record.recovery_attempts[1].worker_reason -eq 'manual_recovery_required' -and
+            $record.recovery_attempts[1].route_reason -eq 'shared_not_verified') 'final record retains both unsuccessful attempts'
+    }
 
     # Exercise the real child environment path using PowerShell, never Codex.
     $env:CODEX_APP_SERVER_WS_URL = 'ws://127.0.0.1:1'

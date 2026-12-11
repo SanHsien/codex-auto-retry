@@ -141,3 +141,4 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 
 
 - A（2026-12-10，`FIX_COMMIT_SHA`）帳號切換曾被 19 筆舊的傳輸停止紀錄阻擋。切換持鎖時沿用守護程式的恢復資格，保留未來仍可能恢復的紀錄對切換的阻擋，並略過已過期紀錄。回歸測試覆蓋兩種舊停止原因。
 - B（2026-12-10，`FIX_COMMIT_SHA`）系統匣改在首次看到有效的 `codex_restart_required` 狀態時提示使用安全啟動入口，每次狀態持續期間提示一次，並遵守通知設定。啟動健康檢查維持既有降級流程。真機日誌的 `codex_background_channel_unavailable` 同時涵蓋舊程序不存在、所有權無法驗證與端點無回應，現有證據無法判定是哪一步失敗。
+- B（2026-12-11，`FIX_COMMIT_SHA`）假 runtime 重現 `prepared` 後第一次路由尚未通過驗證，舊啟動器送出第二筆恢復。worker 每次受理恢復都先清理再準備後端，且該次掃描的心跳在 `prepared` 之後才發布。現在收到 `prepared` 就在原 44 秒預算內重驗，且送出 Desktop 前仍完整檢查。`desktop-launch.json` 保留每次請求前後的路由原因、檢查細項和 worker 回覆。2026-12-11 真機兩次 `prepared` 後仍走官方路由，最後一次已知原因為 `shared_not_verified`。當時缺少該檢查的細項，待維護者以新版驗證首次失敗的條件及後端 PID。

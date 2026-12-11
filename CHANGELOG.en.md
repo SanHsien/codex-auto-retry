@@ -10,6 +10,9 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Fixed
+- **Safe Codex launch**: Once the daemon reports that the shared backend is prepared, the launcher retries verification within the existing 44-second budget. This avoids a second recovery request that could restart the backend after a transient verification failure. `desktop-launch.json` retains the route checks and daemon reply for each attempt. The launcher uses the official backend if verification still fails.
+
 ## [1.4.0] - 2026-12-11
 
 ### Added

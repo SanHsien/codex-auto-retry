@@ -78,7 +78,7 @@ function Test-CodexLaunchWorker {
 
 function Get-CodexLaunchRoute {
     param([string]$Runtime, [switch]$OfficialOnly)
-    $result = [pscustomobject]@{ Mode = 'official'; Reason = 'official_requested'; Endpoint = $null }
+    $result = [pscustomobject]@{ Mode = 'official'; Reason = 'official_requested'; Detail = $null; Endpoint = $null }
     if ($OfficialOnly) { return $result }
     $result.Reason = 'runtime_path_unsafe'
     if (Get-CodexAutoRetryRedirectedPath -Path $Runtime) { return $result }
@@ -90,16 +90,19 @@ function Get-CodexLaunchRoute {
     if ((Get-CodexAutoRetryStatusProperty $config 'shared_app_server_enabled' $false) -ne $true) { return $result }
     $result.Reason = 'worker_not_fresh'
     $heartbeat = ConvertTo-CodexAutoRetryDateTimeOffset (Get-CodexAutoRetryStatusProperty $status 'last_scan_at')
-    if ($null -eq $heartbeat -or (Get-CodexAutoRetryStatusProperty $status 'running' $false) -ne $true) { return $result }
+    if ($null -eq $heartbeat -or (Get-CodexAutoRetryStatusProperty $status 'running' $false) -ne $true) {
+        $result.Detail = 'heartbeat_missing_or_worker_stopped'; return $result
+    }
     $age = ([DateTimeOffset]::UtcNow - $heartbeat.ToUniversalTime()).TotalSeconds
-    if ($age -lt 0 -or $age -gt 15 -or -not (Test-CodexLaunchWorker $status $Runtime)) { return $result }
+    if ($age -lt 0 -or $age -gt 15) { $result.Detail = 'heartbeat_out_of_range'; return $result }
+    if (-not (Test-CodexLaunchWorker $status $Runtime)) { $result.Detail = 'worker_identity_unverified'; return $result }
     $result.Reason = 'shared_not_verified'
     try {
         $state = Read-CodexLaunchJson (Join-Path $Runtime 'shared-server.json')
         $port = [int](Get-CodexAutoRetryStatusProperty $config 'shared_app_server_port' 0)
-        if ($port -lt 1024 -or $port -gt 65535) { return $result }
+        if ($port -lt 1024 -or $port -gt 65535) { $result.Detail = 'configured_port_invalid'; return $result }
         $shared = Get-CodexAutoRetrySharedServerStatus -State $state -ExpectedPort $port
-        if ($shared.Status -ne 'live') { return $result }
+        if ($shared.Status -ne 'live') { $result.Detail = $shared.Reason; return $result }
         $result.Reason = 'shared_handshake_failed'
         if (-not (Test-CodexLaunchWebSocket $shared.Endpoint)) { return $result }
         $result.Mode = 'shared'; $result.Reason = 'verified'; $result.Endpoint = $shared.Endpoint
@@ -142,9 +145,9 @@ function Wait-CodexDesktopStopped {
 }
 
 function Invoke-CodexLaunchRecovery {
-    param([string]$Runtime, [string]$Executable)
+    param([string]$Runtime, [string]$Executable, [Collections.Generic.List[object]]$RecoveryAttempts = [Collections.Generic.List[object]]::new())
     $route = Get-CodexLaunchRoute $Runtime
-    if ($route.Mode -eq 'shared') { return $route }
+    if ($route.Mode -eq 'shared' -or $route.Reason -eq 'runtime_path_unsafe') { return $route }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $requestSeconds = 20
     $overallSeconds = 44
@@ -158,26 +161,53 @@ function Invoke-CodexLaunchRecovery {
             -not (Test-CodexLaunchWorker $status $Runtime)) { return $route }
         $heartbeat = ConvertTo-CodexAutoRetryDateTimeOffset (Get-CodexAutoRetryStatusProperty $status 'last_scan_at')
         if ($null -eq $heartbeat -or ([DateTimeOffset]::UtcNow - $heartbeat).TotalSeconds -gt 15 -or $heartbeat -gt [DateTimeOffset]::UtcNow) { return $route }
+        $triggerRoute = $route
         $id = [Guid]::NewGuid().ToString('N')
         $requestPath = Join-Path $Runtime 'shared-recovery-request.json'
         $temporary = Join-Path $Runtime ('shared-recovery-' + $id + '.tmp')
         try {
-            $until = [DateTimeOffset]::UtcNow.AddSeconds($requestSeconds)
+            $remaining = $overallSeconds - $clock.Elapsed.TotalSeconds
+            if ($remaining -le 0) { return $route }
+            $until = [DateTimeOffset]::UtcNow.AddSeconds([Math]::Min($requestSeconds, $remaining))
             $request = @{ id = $id; expires_at = $until.ToString('o') }
             [IO.File]::WriteAllText($temporary, ($request | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
             if (Test-Path -LiteralPath $requestPath) { [IO.File]::Replace($temporary, $requestPath, [NullString]::Value) }
             else { [IO.File]::Move($temporary, $requestPath) }
+            $workerReason = 'result_timeout'
             do {
                 Start-Sleep -Milliseconds 200
                 $result = Read-CodexLaunchJson (Join-Path $Runtime 'shared-recovery-result.json')
-                if ((Get-CodexAutoRetryStatusProperty $result 'id' '') -eq $id) { break }
+                if ((Get-CodexAutoRetryStatusProperty $result 'id' '') -eq $id) {
+                    $workerReason = Get-CodexAutoRetryStatusProperty $result 'reason' 'result_missing_reason'
+                    break
+                }
             } while ([DateTimeOffset]::UtcNow -lt $until -and $clock.Elapsed.TotalSeconds -lt $overallSeconds)
-            Write-CodexLaunchResult $Runtime 'official' ('recovery_attempt_' + $attempt) 'checked'
             $route = Get-CodexLaunchRoute $Runtime
+            $attemptReason = 'recovery_attempt_' + $attempt
+            $RecoveryAttempts.Add([ordered]@{
+                reason = $attemptReason; worker_reason = $workerReason
+                trigger_route_reason = $triggerRoute.Reason; trigger_route_detail = $triggerRoute.Detail
+                route_reason = $route.Reason; route_detail = $route.Detail
+            })
+            Write-CodexLaunchResult $Runtime $route.Mode $attemptReason 'checked' $route.Detail $RecoveryAttempts
             if ($route.Mode -eq 'shared') { return $route }
-            if ((Get-CodexAutoRetryStatusProperty $result 'reason' '') -in @('manual_recovery_required', 'preference_disabled', 'desktop_already_running', 'cleanup_not_safe')) { return $route }
+            if ($workerReason -eq 'prepared') {
+                # The worker reports preparation before finishing the tick that publishes its heartbeat.
+                # Recheck within the launch budget so a transient failure cannot restart this backend again.
+                while ($route.Reason -in @('worker_not_fresh', 'shared_not_verified', 'shared_handshake_failed', 'legacy_or_missing_status') -and
+                    $clock.Elapsed.TotalSeconds -lt $overallSeconds) {
+                    $waitMs = [Math]::Min(1000, [int](($overallSeconds - $clock.Elapsed.TotalSeconds) * 1000))
+                    if ($waitMs -le 0) { break }
+                    Start-Sleep -Milliseconds $waitMs
+                    if ($clock.Elapsed.TotalSeconds -ge $overallSeconds) { break }
+                    $route = Get-CodexLaunchRoute $Runtime
+                }
+                return $route
+            }
+            if ($workerReason -in @('manual_recovery_required', 'preference_disabled', 'desktop_already_running', 'cleanup_not_safe')) { return $route }
         } catch {
             $route.Reason = 'recovery_request_failed'
+            $route.Detail = $null
             return $route
         } finally {
             if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
@@ -215,7 +245,8 @@ function New-CodexDesktopStartInfo {
 }
 
 function Write-CodexLaunchResult {
-    param([string]$Runtime, [string]$Mode, [string]$Reason, [string]$Outcome)
+    param([string]$Runtime, [string]$Mode, [string]$Reason, [string]$Outcome, [string]$RouteDetail,
+        [Collections.Generic.List[object]]$RecoveryAttempts)
     $temporary = $null
     try {
         if (-not (Test-Path -LiteralPath $Runtime -PathType Container) -or (Get-CodexAutoRetryRedirectedPath -Path $Runtime)) { return }
@@ -223,6 +254,8 @@ function Write-CodexLaunchResult {
         if (Get-CodexAutoRetryRedirectedPath -Path $target) { return }
         $temporary = Join-Path $Runtime ('desktop-launch.' + [Guid]::NewGuid().ToString('N') + '.tmp')
         $record = @{ timestamp = [DateTimeOffset]::UtcNow.ToString('o'); mode = $Mode; reason = $Reason; outcome = $Outcome }
+        if ($RouteDetail) { $record.route_detail = $RouteDetail }
+        if ($null -ne $RecoveryAttempts -and $RecoveryAttempts.Count -gt 0) { $record.recovery_attempts = $RecoveryAttempts.ToArray() }
         [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $target) { [IO.File]::Replace($temporary, $target, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $target) }
@@ -242,8 +275,9 @@ function Enter-CodexLaunchLock {
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
-$route = [pscustomobject]@{ Mode = 'official'; Reason = 'launch_not_prepared'; Endpoint = $null }
+$route = [pscustomobject]@{ Mode = 'official'; Reason = 'launch_not_prepared'; Detail = $null; Endpoint = $null }
 $launchLock = $null
+$recoveryAttempts = [Collections.Generic.List[object]]::new()
 try {
     if (-not $CheckOnly) { $launchLock = Enter-CodexLaunchLock }
     $route = Get-CodexLaunchRoute -Runtime $DataDir -OfficialOnly:$Official
@@ -255,7 +289,7 @@ try {
         return
     }
     if (-not $Official -and $route.Mode -ne 'shared') {
-        $route = Invoke-CodexLaunchRecovery -Runtime $DataDir -Executable $exe
+        $route = Invoke-CodexLaunchRecovery -Runtime $DataDir -Executable $exe -RecoveryAttempts $recoveryAttempts
     }
     # Recheck immediately before creating the child; never delegate to a shell broker.
     $route = Get-CodexLaunchRoute -Runtime $DataDir -OfficialOnly:$Official
@@ -265,10 +299,10 @@ try {
         # Keep concurrent clicks out until the process is visible to the next probe.
         if ($child.WaitForExit(1000)) { throw 'Codex 啟動後立刻結束，沒有自動重新啟動。 / Codex exited immediately after launch. No automatic restart was attempted.' }
     } finally { $child.Dispose() }
-    Write-CodexLaunchResult $DataDir $route.Mode $route.Reason 'launch_requested'
+    Write-CodexLaunchResult $DataDir $route.Mode $route.Reason 'launch_requested' $route.Detail $recoveryAttempts
 } catch {
     if ($CheckOnly) { throw }
-    Write-CodexLaunchResult $DataDir $route.Mode 'launch_refused_or_failed' 'failed'
+    Write-CodexLaunchResult $DataDir $route.Mode 'launch_refused_or_failed' 'failed' $route.Detail $recoveryAttempts
     Add-Type -AssemblyName System.Windows.Forms
     # ASCII source keeps the Traditional Chinese text valid in Windows PowerShell 5.1.
     $launchTitle = -join [char[]](0x0043, 0x006f, 0x0064, 0x0065, 0x0078, 0x0020, 0x5b89, 0x5168, 0x555f, 0x52d5)
