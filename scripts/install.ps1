@@ -182,7 +182,9 @@ function Recover-IncompleteInstall {
         throw '未完成的執行環境安裝缺少備份資料夾，拒絕用猜測的方式回復。 / The incomplete runtime install is missing its backup directory; refusing a guessed rollback.'
     }
     Stop-InstalledRuntime
-    foreach ($name in @('codex-auto-retry.exe', 'codex-auto-retry-mcp.exe', 'settings.ps1')) {
+    foreach ($name in @('codex-auto-retry.exe', 'codex-auto-retry-mcp.exe', 'settings.ps1') + @(
+        (Get-CodexAutoRetrySupportScriptNames) + 'runtime-plugin.json' | Where-Object { $journal.files.PSObject.Properties[$_] }
+    )) {
         $target = Join-Path $installDir $name
         $backup = Join-Path $backupRoot $name
         $recorded = $journal.files.PSObject.Properties[$name]
@@ -326,9 +328,7 @@ $sharedStatePath = Join-Path $installDir 'shared-server.json'
 $oldRunValue = $null
 $oldStartupApproval = $null
 $oldConfigBytes = $null
-$oldWatchdog = $false
-$oldMcp = $false
-$oldSettings = $false
+$runtimeBackupFiles = [ordered]@{}
 $oldEnvironment = $null
 $oldEnvironmentPresent = $false
 $oldEnvironmentBackupBytes = $null
@@ -341,6 +341,7 @@ $environmentChanged = $false
 $startedProcess = $null
 $installationSucceeded = $false
 $journalCleared = $false
+$runtimeSnapshotReady = $false
 
 try {
     New-Item -ItemType Directory -Force -Path $installDir, $backupRoot | Out-Null
@@ -377,28 +378,16 @@ try {
         $oldRunValue.IndexOf($watchdogTarget, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
         $legacyOwnedEndpoint = @('ws://127.0.0.1:49621', 'ws://127.0.0.1:49321')
     }
-    foreach ($pair in @(
-        @($watchdogTarget, (Join-Path $backupRoot 'codex-auto-retry.exe')),
-        @($mcpTarget, (Join-Path $backupRoot 'codex-auto-retry-mcp.exe')),
-        @($settingsTarget, (Join-Path $backupRoot 'settings.ps1'))
-    )) {
-        if (Test-Path -LiteralPath $pair[0] -PathType Leaf) {
-            Copy-Item -LiteralPath $pair[0] -Destination $pair[1] -Force
-            if ($pair[0] -eq $watchdogTarget) { $oldWatchdog = $true }
-            if ($pair[0] -eq $mcpTarget) { $oldMcp = $true }
-            if ($pair[0] -eq $settingsTarget) { $oldSettings = $true }
-        }
-    }
 	$runtimeProcessesBefore = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
 		Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $watchdogTarget, [System.StringComparison]::OrdinalIgnoreCase) })
-	$runtimeBackupFiles = [ordered]@{}
-	foreach ($name in @('codex-auto-retry.exe', 'codex-auto-retry-mcp.exe', 'settings.ps1', 'config.json', 'environment-backup.json', 'shared-server.json')) {
-		$source = Join-Path $installDir $name
-		$runtimeBackupFiles[$name] = Test-Path -LiteralPath $source -PathType Leaf
-		if ($runtimeBackupFiles[$name]) {
-			Copy-Item -LiteralPath $source -Destination (Join-Path $backupRoot $name) -Force
-		}
-	}
+    $runtimeFileNames = @('codex-auto-retry.exe', 'codex-auto-retry-mcp.exe', 'settings.ps1', 'runtime-plugin.json') + @(Get-CodexAutoRetrySupportScriptNames)
+    foreach ($name in $runtimeFileNames + @('config.json', 'environment-backup.json', 'shared-server.json')) {
+        $source = Join-Path $installDir $name
+        $runtimeBackupFiles[$name] = Test-Path -LiteralPath $source -PathType Leaf
+        if ($runtimeBackupFiles[$name]) {
+            Copy-Item -LiteralPath $source -Destination (Join-Path $backupRoot $name) -Force
+        }
+    }
 	$journal = [pscustomobject][ordered]@{
 		schema_version = 1
 		transaction_id = [guid]::NewGuid().ToString('N')
@@ -416,6 +405,7 @@ try {
 		created_at = [DateTime]::UtcNow.ToString('o')
 	}
 	Write-CodexAutoRetryJsonAtomic -Path $installJournalPath -Value $journal
+    $runtimeSnapshotReady = $true
 
     Stop-InstalledRuntime
 	$journal.phase = 'runtime_stopped'
@@ -468,7 +458,7 @@ try {
         SharedAppServer = if ($EnableSharedAppServer) { 'ws://127.0.0.1:' + (Get-CodexAutoRetrySharedAppServerPort -ConfigPath $configPath) } else { $null }
         EnvironmentChanged = [bool]$environmentMigration.Restored
         DesktopLaunchMode = 'process_scoped'
-        SafeLauncher = Join-Path $PSScriptRoot 'launch-codex.ps1'
+        SafeLauncher = Join-Path $installDir 'launch-codex.ps1'
         CodexRestartRequired = [string]$status.controller_state -eq 'codex_restart_required'
         StartMenuShortcutsCreated = [bool]$shellIntegration.StartMenuCreated
         DesktopShortcutCreated = [bool]$shellIntegration.DesktopCreated
@@ -515,13 +505,15 @@ catch {
         elseif ($currentRunAfterFailure -ne $oldRunValue) {
             Write-Warning '回復時開機啟動項目被改過，已保留同時修改的值。 / Startup entry changed during rollback; the concurrent value was preserved.'
         }
-        foreach ($pair in @(
-            @($watchdogTarget, (Join-Path $backupRoot 'codex-auto-retry.exe'), $oldWatchdog),
-            @($mcpTarget, (Join-Path $backupRoot 'codex-auto-retry-mcp.exe'), $oldMcp),
-            @($settingsTarget, (Join-Path $backupRoot 'settings.ps1'), $oldSettings)
-        )) {
-            if ($pair[2] -and (Test-Path -LiteralPath $pair[1] -PathType Leaf)) { Copy-Item -LiteralPath $pair[1] -Destination $pair[0] -Force }
-            elseif (-not $pair[2]) { Remove-Item -LiteralPath $pair[0] -Force -ErrorAction SilentlyContinue }
+        if ($runtimeSnapshotReady) {
+            foreach ($name in $runtimeFileNames) {
+                $target = Join-Path $installDir $name
+                if ($runtimeBackupFiles[$name]) {
+                    Copy-Item -LiteralPath (Join-Path $backupRoot $name) -Destination $target -Force
+                } else {
+                    Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
         if ($null -ne $oldConfigBytes) { [System.IO.File]::WriteAllBytes($configPath, $oldConfigBytes) }
         else { Remove-Item -LiteralPath $configPath -Force -ErrorAction SilentlyContinue }

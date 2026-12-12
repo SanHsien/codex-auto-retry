@@ -253,6 +253,45 @@ function Read-JsonOrNull {
     catch { return $null }
 }
 
+function Get-ManagerVersions {
+    param($Status)
+    $runtimeManifestPath = Join-Path $installDir 'runtime-plugin.json'
+    $pluginManifest = Read-JsonOrNull -Path (Join-Path $pluginTarget '.codex-plugin\plugin.json')
+    $pluginInstalled = (Get-CodexAutoRetryStatusProperty $pluginManifest 'name') -ceq 'codex-auto-retry'
+    $pluginVersion = if ($pluginInstalled) { [string](Get-CodexAutoRetryStatusProperty $pluginManifest 'version') }
+    $runtimeVersion = if (Test-Path -LiteralPath $runtimeManifestPath) {
+        $runtimeManifest = Read-JsonOrNull -Path $runtimeManifestPath
+        if ((Get-CodexAutoRetryStatusProperty $runtimeManifest 'name') -ceq 'codex-auto-retry') {
+            [string](Get-CodexAutoRetryStatusProperty $runtimeManifest 'version')
+        }
+    } else {
+        # Older installations only recorded the runtime version in status.json.
+        [string](Get-CodexAutoRetryStatusProperty $Status 'version')
+    }
+    $versionsKnown = -not [string]::IsNullOrWhiteSpace($runtimeVersion) -and -not [string]::IsNullOrWhiteSpace($pluginVersion)
+    [pscustomobject]@{
+        PluginInstalled = $pluginInstalled
+        PluginVersion = $pluginVersion
+        RuntimeVersion = $runtimeVersion
+        Match = $versionsKnown -and $runtimeVersion -ceq $pluginVersion
+        Mismatch = $versionsKnown -and $runtimeVersion -cne $pluginVersion
+    }
+}
+
+function Get-ManagerPluginScript {
+    param([string]$Name)
+    $path = Join-Path $pluginTarget "scripts\$Name"
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $versions = Get-ManagerVersions -Status (Read-JsonOrNull -Path $statusPath)
+        if (-not $versions.Match) {
+            $runtimeVersion = if ($versions.RuntimeVersion) { $versions.RuntimeVersion } else { '?' }
+            $pluginVersion = if ($versions.PluginVersion) { $versions.PluginVersion } else { '?' }
+            throw "無法確認外掛與執行環境版本相符（外掛 $pluginVersion，執行環境 $runtimeVersion），已拒絕執行 $Name。請重新安裝。 / Plugin and runtime versions do not match or could not be verified (plugin $pluginVersion, runtime $runtimeVersion). Refusing to run $Name. Reinstall Codex Auto Retry."
+        }
+    }
+    return $path
+}
+
 function Get-ManagerState {
     $status = Read-JsonOrNull -Path $statusPath
     $config = Read-JsonOrNull -Path $configPath
@@ -288,10 +327,11 @@ function Get-ManagerState {
     }
     $sharedStateStatus = [string]$sharedVerification.Status
     $endpoint = [Environment]::GetEnvironmentVariable('CODEX_APP_SERVER_WS_URL', 'User')
-    $manifest = Read-JsonOrNull -Path (Join-Path $pluginTarget '.codex-plugin\plugin.json')
+    $versions = Get-ManagerVersions -Status $status
     return [pscustomobject][ordered]@{
-        PluginInstalled = $null -ne $manifest -and [string]$manifest.name -eq 'codex-auto-retry'
-        PluginVersion = if ($manifest) { [string]$manifest.version } else { $null }
+        PluginInstalled = $versions.PluginInstalled
+        PluginVersion = $versions.PluginVersion
+        PluginVersionMismatch = $versions.Mismatch
         InstallDir = $installDir
         ConfigPath = $configPath
         LogPath = Join-Path $installDir 'logs\daemon.log'
@@ -299,7 +339,7 @@ function Get-ManagerState {
         ProcessCount = $processes.Count
         ProcessIds = @($processes | ForEach-Object { [int]$_.ProcessId })
         HeartbeatFresh = $heartbeatFresh
-        RuntimeVersion = if ($status) { [string]$status.version } else { $null }
+        RuntimeVersion = $versions.RuntimeVersion
         LastScanAt = if ($status) { $status.last_scan_at } else { $null }
         StartupMode = $startupMode
         StartupEntry = if ([string]::IsNullOrWhiteSpace($startupEntry)) { $null } else { $startupEntry }
@@ -309,7 +349,7 @@ function Get-ManagerState {
         SharedModeRequested = if ($config -and $config.PSObject.Properties['shared_app_server_requested']) { [bool]$config.shared_app_server_requested } elseif ($config -and $config.PSObject.Properties['shared_app_server_enabled']) { [bool]$config.shared_app_server_enabled } else { $false }
         SharedEndpointConfigured = -not [string]::IsNullOrWhiteSpace($endpoint)
         DesktopLaunchMode = Get-CodexAutoRetryStatusProperty -Status $status -Name 'desktop_launch_mode' -Default 'legacy_unprotected'
-        SafeLauncher = Join-Path $PSScriptRoot 'launch-codex.ps1'
+        SafeLauncher = Join-Path $installDir 'launch-codex.ps1'
         SharedServerState = $sharedStateStatus
         SharedServerVerification = [string]$sharedVerification.Reason
         SharedAppServerMemoryUsageMB = Get-CodexAutoRetryStatusProperty -Status $status -Name 'shared_app_server_memory_usage_mb' -Default 0
@@ -377,12 +417,12 @@ function Invoke-ManagedScript {
 }
 
 function Invoke-ManagerSafeDisable {
-    $safeDisable = Join-Path $pluginTarget 'scripts\safe-disable.ps1'
+    $safeDisable = Join-Path $installDir 'safe-disable.ps1'
     if (-not (Test-Path -LiteralPath $safeDisable -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($ReleaseRoot)) {
         $safeDisable = Join-Path $ReleaseRoot 'payload\codex-auto-retry\scripts\safe-disable.ps1'
     }
     if (-not (Test-Path -LiteralPath $safeDisable -PathType Leaf)) {
-        $safeDisable = Join-Path $installDir 'safe-disable.ps1'
+        $safeDisable = Get-ManagerPluginScript -Name 'safe-disable.ps1'
     }
     $null = Invoke-ManagedScript -Path $safeDisable -Arguments @('-DataDir', $installDir)
     return Get-ManagerState
@@ -449,9 +489,13 @@ function Invoke-ManagerAction {
             return Get-ManagerState
         }
         'launch-codex' {
-            $launcher = Join-Path $PSScriptRoot 'launch-codex.ps1'
+            $launcher = Join-Path $installDir 'launch-codex.ps1'
+            if (-not (Test-Path -LiteralPath $launcher -PathType Leaf) -and
+                $PSScriptRoot -ne (Join-Path $pluginTarget 'scripts')) {
+                $launcher = Join-Path $PSScriptRoot 'launch-codex.ps1'
+            }
             if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-                $launcher = Join-Path $pluginTarget 'scripts\launch-codex.ps1'
+                $launcher = Get-ManagerPluginScript -Name 'launch-codex.ps1'
             }
             $null = Invoke-ManagedScript -Path $launcher -Arguments @('-DataDir', $installDir)
             return Get-ManagerState
@@ -495,6 +539,7 @@ $managerText = @{
 }
 $managerStateLabels = @{
     PluginInstalled = '外掛已安裝'; PluginVersion = '外掛版本'; InstallDir = '安裝資料夾'
+    PluginVersionMismatch = '外掛與執行環境版本不符'
     ConfigPath = '設定檔路徑'; LogPath = '執行日誌路徑'
     ServiceRunning = '服務執行中'; ProcessCount = '行程數'; ProcessIds = '行程 ID'
     HeartbeatFresh = '心跳正常'; RuntimeVersion = '執行版本'; LastScanAt = '最近掃描'

@@ -10,6 +10,9 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Fixed
+- **Safe Codex launch**: Source installs and release deployments install the launcher and its helper scripts in the runtime directory. Startup Manager uses plugin-directory fallback scripts only when the versions can be verified and match, and reports mismatches in its status output and window.
+
 ## [1.4.1] - 2026-12-11
 
 ### Fixed

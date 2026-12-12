@@ -5,6 +5,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'release\windows\common.ps1')
 . (Join-Path $repo 'release\windows\upgrade-runtime.ps1')
 . (Join-Path $PSScriptRoot 'startup-approval.ps1')
+. (Join-Path $PSScriptRoot 'shell-integration.ps1')
 $testRoot = Join-Path $env:TEMP ('codex-auto-retry-upgrade-test-' + [guid]::NewGuid().ToString('N'))
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'release\windows\deploy.ps1'), [ref]$tokens, [ref]$errors)
@@ -48,6 +49,9 @@ function Invoke-UpgradeFixture {
     $SkipRuntimeInstall = $false; $SkipPluginRegistration = $false; $EnableSharedAppServer = $false
     $manifest = [pscustomobject]@{packageVersion='0.7.11';pluginVersion='new'}
     New-Item -ItemType Directory -Path $pluginTarget, $runtimePath, (Join-Path $payloadRoot 'scripts') -Force | Out-Null
+    foreach ($name in @('launch-codex.ps1', 'path-safety.ps1', 'shared-server-status.ps1')) {
+        [IO.File]::WriteAllText((Join-Path $payloadRoot "scripts\$name"), 'new support file')
+    }
     Write-JsonAtomic (Join-Path $pluginTarget '.codex-plugin\plugin.json') ([pscustomobject]@{name='codex-auto-retry';version='old'})
     Write-JsonAtomic (Join-Path $payloadRoot '.codex-plugin\plugin.json') ([pscustomobject]@{name='codex-auto-retry';version='new'})
     Write-JsonAtomic (Join-Path $payloadRoot '.mcp.json') ([pscustomobject]@{mcpServers=@{'codex-auto-retry'=@{command='powershell.exe';args=@()}}})
@@ -56,6 +60,10 @@ function Invoke-UpgradeFixture {
     $marketplace = Ensure-MarketplaceEntry $marketplace
     foreach ($file in @('codex-auto-retry.exe','codex-auto-retry-mcp.exe','settings.ps1')) {
         [IO.File]::WriteAllText((Join-Path $runtimePath $file), 'old runtime')
+    }
+    if ($Scenario -ne 'fresh-failure') {
+        [IO.File]::WriteAllText((Join-Path $runtimePath 'launch-codex.ps1'), 'old launcher')
+        Write-JsonAtomic (Join-Path $runtimePath 'runtime-plugin.json') ([pscustomobject]@{name='codex-auto-retry';version='old'})
     }
     foreach ($file in @('config.json','state.json','control.json')) {
         [IO.File]::WriteAllText((Join-Path $runtimePath $file), '{"sentinel":"preserve"}')
@@ -78,6 +86,7 @@ function Stop-CodexAutoRetrySharedServerIfUnused { param($DataDir) $script:share
     }
     function Test-CodexDesktopRunning { return $Scenario -eq 'desktop-reopened' -and $script:installCalls -gt 0 }
     function Stop-RuntimeForUpgrade { param($RuntimePath) $script:stopCalls++; return $true }
+    function Register-CodexAutoRetryShellIntegration { param($InstallDir,$UserProfileRoot,$Version,[switch]$CreateDesktopShortcut) }
     function Install-Runtime {
         param($PluginPath,$EnableSharedAppServer)
         $script:installCalls++
@@ -127,6 +136,10 @@ function Stop-CodexAutoRetrySharedServerIfUnused { param($DataDir) $script:share
         foreach ($file in @('codex-auto-retry.exe','codex-auto-retry-mcp.exe','settings.ps1')) {
             if ([IO.File]::ReadAllText((Join-Path $runtimePath $file)) -ne 'new runtime') { throw 'Successful runtime was replaced by old files.' }
         }
+        if ([IO.File]::ReadAllText((Join-Path $runtimePath 'launch-codex.ps1')) -ne 'new support file' -or
+            (Read-JsonDocument (Join-Path $runtimePath 'runtime-plugin.json')).version -ne 'new') {
+            throw 'Release deployment omitted the runtime launcher or version.'
+        }
         return
     }
     if ($failure -notmatch 'exit=23' -or $failure -match 'SECRET' -or $script:installCalls -ne 1) { throw "Wrong injected failure: $failure" }
@@ -138,7 +151,7 @@ function Stop-CodexAutoRetrySharedServerIfUnused { param($DataDir) $script:share
     if ($Scenario -eq 'desktop-reopened') {
         if ($script:stopCalls -ne 1) { throw 'Rollback stopped a service after Desktop reopened.' }
     } elseif ($Scenario -eq 'fresh-failure') {
-        foreach ($file in @('codex-auto-retry.exe','codex-auto-retry-mcp.exe','settings.ps1')) {
+        foreach ($file in @('codex-auto-retry.exe','codex-auto-retry-mcp.exe','settings.ps1','launch-codex.ps1','runtime-plugin.json','path-safety.ps1','shared-server-status.ps1')) {
             if (Test-Path -LiteralPath (Join-Path $runtimePath $file)) { throw 'Fresh-install runtime remained after rollback.' }
         }
         if ((Test-Path -LiteralPath $pluginTarget) -or (Test-Path -LiteralPath $marketplacePath) -or
@@ -149,6 +162,10 @@ function Stop-CodexAutoRetrySharedServerIfUnused { param($DataDir) $script:share
         }
         $old = Read-JsonDocument (Join-Path $pluginTarget '.codex-plugin\plugin.json')
         if ($old.version -ne 'old') { throw 'Plugin source was not restored.' }
+        if ([IO.File]::ReadAllText((Join-Path $runtimePath 'launch-codex.ps1')) -ne 'old launcher' -or
+            (Read-JsonDocument (Join-Path $runtimePath 'runtime-plugin.json')).version -ne 'old') {
+            throw 'Rollback did not restore the runtime launcher and version.'
+        }
         if ($Scenario -eq 'foreign-startup') {
             if ($script:runValue -ne 'foreign.exe') { throw 'Concurrent startup was overwritten.' }
         } elseif ($Scenario -eq 'foreign-approval') {
