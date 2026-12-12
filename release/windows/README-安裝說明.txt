@@ -1,4 +1,4 @@
-Codex Auto Retry 1.4.1 - Windows x64 安裝說明 / Installation Guide
+Codex Auto Retry 1.4.2 - Windows x64 安裝說明 / Installation Guide
 ==================================================================
 
 （English version follows the Chinese section.）
@@ -30,8 +30,12 @@ Codex Auto Retry 1.4.1 - Windows x64 安裝說明 / Installation Guide
 6. 驗證是否安裝成功：
    開啟 Codex App 新建一個任務，傳送提示詞：「開啟 Codex Auto Retry 管理面板」。若能正常彈出內嵌管理面板並顯示心跳健康，即代表就緒！
 
-版本特性說明（1.4.1）
+版本特性說明（1.4.2）
 --------------------
+1.4.2 修正：
+- 「安全開啟 Codex」捷徑不再執行外掛資料夾裡的舊版啟動器：安裝時把啟動器放進執行環境，外掛與執行環境版本不符時拒絕使用備援並提示重新安裝。
+- Windows 重開機後，若共用後端只剩上次開機留下的紀錄，守護程式會在原埠啟動並驗證新的後端，不必再手動用安全入口重開；失敗時記錄具體原因。
+
 1.4.1 修正：
 - 「安全開啟 Codex」從 PowerShell 7 環境啟動時，不再因模組路徑而無法驗證共用後端、退回官方模式（自動接續因此失效）。
 - 守護程式回報共用後端已準備後，啟動器在原時限內重新驗證，不再重複要求恢復而重啟後端；desktop-launch.json 記錄每次檢查細項。

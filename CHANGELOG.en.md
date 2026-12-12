@@ -10,6 +10,8 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-12
+
 ### Fixed
 - **Safe Codex launch**: Source installs and release deployments install the launcher and its helper scripts in the runtime directory. Startup Manager uses plugin-directory fallback scripts only when the versions can be verified and match, and reports mismatches in its status output and window.
 - After a Windows reboot, the watchdog tries to start and verify a replacement shared backend when it confirms the recorded process is from a previous boot. Startup failures retain their existing category and include a detailed reason in the log and `status.json`.
