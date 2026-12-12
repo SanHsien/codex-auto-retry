@@ -77,6 +77,18 @@ function New-CodexAutoRetryShortcutFile {
     }
 }
 
+function Get-CodexAutoRetrySupportScriptNames {
+    'startup-manager.ps1'
+    'launch-codex.ps1'
+    'safe-disable.ps1'
+    'uninstall.ps1'
+    'environment.ps1'
+    'path-safety.ps1'
+    'startup-approval.ps1'
+    'shared-server-status.ps1'
+    'shell-integration.ps1'
+}
+
 function Copy-CodexAutoRetrySupportFiles {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptsRoot,
@@ -84,16 +96,13 @@ function Copy-CodexAutoRetrySupportFiles {
         [string]$ReleaseRoot = ''
     )
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    foreach ($scriptName in @(
-        'startup-manager.ps1',
-        'safe-disable.ps1',
-        'uninstall.ps1',
-        'environment.ps1',
-        'path-safety.ps1',
-        'startup-approval.ps1',
-        'shared-server-status.ps1',
-        'shell-integration.ps1'
-    )) {
+    $manifestPath = Join-Path (Split-Path -Parent $ScriptsRoot) '.codex-plugin\plugin.json'
+    foreach ($required in @($manifestPath) + @('launch-codex.ps1', 'path-safety.ps1', 'shared-server-status.ps1' | ForEach-Object { Join-Path $ScriptsRoot $_ })) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "缺少安全啟動所需的檔案：$required / A file required for safe launch is missing: $required"
+        }
+    }
+    foreach ($scriptName in (Get-CodexAutoRetrySupportScriptNames)) {
         $src = Join-Path $ScriptsRoot $scriptName
         if (Test-Path -LiteralPath $src -PathType Leaf) {
             $dst = Join-Path $InstallDir $scriptName
@@ -102,6 +111,7 @@ function Copy-CodexAutoRetrySupportFiles {
             }
         }
     }
+    Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $InstallDir 'runtime-plugin.json') -Force
     foreach ($iconCandidate in @(
         (Join-Path $ScriptsRoot 'source\ui\app-icon.ico'),
         (Join-Path $ScriptsRoot 'app-icon.ico'),

@@ -3,6 +3,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'environment.ps1')
+. (Join-Path $PSScriptRoot 'shell-integration.ps1')
 $installSource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'install.ps1')
 $tokens = $null
 $parseErrors = $null

@@ -575,6 +575,7 @@ catch {
 }
 
 try {
+    . (Join-Path $payloadRoot 'scripts\shell-integration.ps1')
     $unfinished = Read-UpgradeJournal -Path $upgradeJournalPath
     if ($unfinished) {
         $phase = [string]$unfinished.phase
@@ -722,13 +723,9 @@ try {
         else {
             [void](Install-Runtime -PluginPath $pluginTarget -EnableSharedAppServer:$EnableSharedAppServer)
         }
-        $shellHelper = Join-Path $pluginTarget 'scripts\shell-integration.ps1'
-        if (Test-Path -LiteralPath $shellHelper -PathType Leaf) {
-            . $shellHelper
-            Copy-CodexAutoRetrySupportFiles -ScriptsRoot (Join-Path $pluginTarget 'scripts') -InstallDir $runtimePath -ReleaseRoot $pkgRoot
-            $baseVer = ([string]$manifest.pluginVersion -split '\+', 2)[0]
-            [void](Register-CodexAutoRetryShellIntegration -InstallDir $runtimePath -UserProfileRoot $profileRootPath -Version $baseVer -CreateDesktopShortcut:$createShortcut)
-        }
+        Copy-CodexAutoRetrySupportFiles -ScriptsRoot (Join-Path $pluginTarget 'scripts') -InstallDir $runtimePath -ReleaseRoot $pkgRoot
+        $baseVer = ([string]$manifest.pluginVersion -split '\+', 2)[0]
+        [void](Register-CodexAutoRetryShellIntegration -InstallDir $runtimePath -UserProfileRoot $profileRootPath -Version $baseVer -CreateDesktopShortcut:$createShortcut)
 		$journal.phase = 'runtime_installed'
 		Write-JsonAtomic -Path $upgradeJournalPath -Value $journal
     }

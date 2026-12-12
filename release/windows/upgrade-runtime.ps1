@@ -12,13 +12,27 @@
     }
 }
 
+function Get-UpgradeRuntimeFileNames {
+    param([int]$SchemaVersion)
+    'codex-auto-retry.exe'
+    'codex-auto-retry-mcp.exe'
+    'settings.ps1'
+    if ($SchemaVersion -eq 2) {
+        Get-CodexAutoRetrySupportScriptNames
+        'runtime-plugin.json'
+        'uninstall-release.ps1'
+        'common.ps1'
+        'app-icon.ico'
+    }
+}
+
 function Backup-UpgradeRuntime {
     param([string]$RuntimePath, [string]$TransactionRoot, [string]$RunName = 'CodexAutoRetry')
     Assert-UpgradePlainPath $RuntimePath
     Assert-UpgradePlainPath $TransactionRoot
     $backup = Join-Path $TransactionRoot 'runtime-backup'
     New-Item -ItemType Directory -Path $backup | Out-Null
-    $files = foreach ($name in @('codex-auto-retry.exe', 'codex-auto-retry-mcp.exe', 'settings.ps1')) {
+    $files = foreach ($name in (Get-UpgradeRuntimeFileNames -SchemaVersion 2)) {
         $path = Join-Path $RuntimePath $name
         Assert-UpgradePlainPath $path
         $present = Test-Path -LiteralPath $path -PathType Leaf
@@ -35,7 +49,7 @@ function Backup-UpgradeRuntime {
     finally { if ($key) { $key.Close() } }
     $approval = Get-CodexAutoRetryStartupApproval -RunName $RunName
     $record = [pscustomobject]@{
-        schema_version = 1; files = @($files); run_value = $run
+        schema_version = 2; files = @($files); run_value = $run
         approval = if ($approval.Present) { [Convert]::ToBase64String([byte[]]$approval.Bytes) } else { $null }
     }
     Write-JsonAtomic -Path (Join-Path $backup 'snapshot.json') -Value $record
@@ -47,8 +61,8 @@ function Restore-UpgradeRuntime {
     Assert-UpgradePlainPath $TransactionRoot
     $backup = Join-Path $TransactionRoot 'runtime-backup'
     $record = Read-JsonDocument (Join-Path $backup 'snapshot.json')
-    if ($null -eq $record -or $record.schema_version -ne 1) { throw '執行環境回復快照遺失或無效。 / Runtime rollback snapshot is missing or invalid.' }
-    $names = @('codex-auto-retry.exe', 'codex-auto-retry-mcp.exe', 'settings.ps1')
+    if ($null -eq $record -or $record.schema_version -notin @(1, 2)) { throw '執行環境回復快照遺失或無效。 / Runtime rollback snapshot is missing or invalid.' }
+    $names = @(Get-UpgradeRuntimeFileNames -SchemaVersion $record.schema_version)
     if (@($record.files).Count -ne $names.Count) { throw '執行環境回復的檔案清單無效。 / Runtime rollback file list is invalid.' }
     # Verify every backup before changing any target. Never guess after damage.
     foreach ($name in $names) {

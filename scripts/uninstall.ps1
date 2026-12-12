@@ -170,6 +170,8 @@ if (Test-Path -LiteralPath $installDir) {
             (Join-Path $installDir 'settings.ps1'),
             (Join-Path $installDir 'app-icon.ico'),
             (Join-Path $installDir 'startup-manager.ps1'),
+            (Join-Path $installDir 'launch-codex.ps1'),
+            (Join-Path $installDir 'runtime-plugin.json'),
             (Join-Path $installDir 'safe-disable.ps1'),
             (Join-Path $installDir 'uninstall.ps1'),
             (Join-Path $installDir 'uninstall-release.ps1'),

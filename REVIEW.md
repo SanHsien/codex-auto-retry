@@ -143,3 +143,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 
 - B（2026-12-10，`9d40a30`）系統匣改在首次看到有效的 `codex_restart_required` 狀態時提示使用安全啟動入口，每次狀態持續期間提示一次，並遵守通知設定。啟動健康檢查維持既有降級流程。真機日誌的 `codex_background_channel_unavailable` 同時涵蓋舊程序不存在、所有權無法驗證與端點無回應，現有證據無法判定是哪一步失敗。
 - B（2026-12-11，`4f5b60f`）假 runtime 重現 `prepared` 後第一次路由尚未通過驗證，舊啟動器送出第二筆恢復。worker 每次受理恢復都先清理再準備後端，且該次掃描的心跳在 `prepared` 之後才發布。現在收到 `prepared` 就在原 44 秒預算內重驗，且送出 Desktop 前仍完整檢查。`desktop-launch.json` 保留每次請求前後的路由原因、檢查細項和 worker 回覆。2026-12-11 真機兩次 `prepared` 後仍走官方路由，最後一次已知原因為 `shared_not_verified`。當時缺少該檢查的細項，待維護者以新版驗證首次失敗的條件及後端 PID。
 - B 根因（2026-12-11，`fe2e275`）真機加記檢查細項後，每次失敗都是 `executable_hash_unavailable`：從 PowerShell 7 以 `Start-Process` 啟動的 Windows PowerShell 5.1 繼承 PowerShell 7 的 `PSModulePath`，`Get-FileHash` 所在模組載不進來（`CommandNotFoundException`）。啟動器現在於 5.1 移除 PowerShell 7 的模組目錄，執行檔雜湊改用 .NET 計算；迴歸測試以帶 PowerShell 7 模組路徑的 5.1 子程序重現，修補前失敗、修補後通過。
+
+## 2026-12-12：桌面捷徑執行舊版安全啟動器
+
+- 2026-12-11 發現從原始碼升級後，桌面捷徑指向新版執行環境，卻因缺少本機啟動器而使用 v1.2.0 外掛中的指令碼。修正於 `FIX_COMMIT_SHA`（2026-12-12）。安裝和部署會複製啟動器與相依指令碼，啟動管理員優先使用執行環境的副本，僅在版本相符時使用外掛備援，並在狀態與視窗標示版本不符。

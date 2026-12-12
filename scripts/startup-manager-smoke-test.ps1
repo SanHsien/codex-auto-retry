@@ -1,9 +1,101 @@
 ﻿[CmdletBinding()]
-param()
+param([switch]$LauncherOnly)
 
 $ErrorActionPreference = 'Stop'
 $manager = Join-Path $PSScriptRoot 'startup-manager.ps1'
 if (-not (Test-Path -LiteralPath $manager -PathType Leaf)) { throw 'startup-manager.ps1 is missing.' }
+
+function Test-ManagerLauncherRouting {
+    $root = Join-Path $env:TEMP ('codex-auto-retry-launcher-routing-' + [guid]::NewGuid().ToString('N'))
+    $runtime = Join-Path $root 'local\CodexAutoRetry'
+    $plugin = Join-Path $root 'profile\plugins\codex-auto-retry'
+    $marker = Join-Path $runtime 'script-ran.txt'
+    $manifestPath = Join-Path $plugin '.codex-plugin\plugin.json'
+    $managerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        (Join-Path $runtime 'startup-manager.ps1'), '-UserProfileRoot', (Join-Path $root 'profile'),
+        '-LocalAppDataRoot', (Join-Path $root 'local'))
+    try {
+        New-Item -ItemType Directory -Force -Path $runtime, (Join-Path $plugin 'scripts'), (Split-Path -Parent $manifestPath) | Out-Null
+        foreach ($name in @('startup-manager.ps1', 'startup-approval.ps1', 'shared-server-status.ps1', 'path-safety.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $runtime
+        }
+        [IO.File]::WriteAllText((Join-Path $runtime 'status.json'), '{"version":"1.4.1","running":false,"last_scan_at":null}')
+        [IO.File]::WriteAllText($manifestPath, '{"name":"codex-auto-retry","version":"1.2.0"}')
+        $probe = @'
+param($DataDir)
+[IO.File]::WriteAllText((Join-Path $DataDir 'script-ran.txt'), $PSScriptRoot)
+'@
+        foreach ($name in @('launch-codex.ps1', 'safe-disable.ps1')) {
+            [IO.File]::WriteAllText((Join-Path $plugin "scripts\$name"), $probe)
+        }
+        foreach ($action in @('launch-codex', 'safe-disable')) {
+            $ErrorActionPreference = 'Continue'
+            $output = & powershell.exe @managerArgs -Action $action 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if (Test-Path -LiteralPath $marker) { throw "Mismatched plugin script ran: $action" }
+            if ($code -eq 0 -or $output -notmatch '1\.4\.1' -or $output -notmatch '1\.2\.0') {
+                throw "Expected a version refusal for $action.`n$output"
+            }
+        }
+        $output = & powershell.exe @managerArgs -Action status | Out-String
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch 'PluginVersionMismatch\s*:\s*True') {
+            throw "Status did not report the version mismatch.`n$output"
+        }
+
+        . (Join-Path $PSScriptRoot 'shell-integration.ps1')
+        Copy-CodexAutoRetrySupportFiles -ScriptsRoot $PSScriptRoot -InstallDir $runtime
+        foreach ($name in @('launch-codex.ps1', 'shared-server-status.ps1', 'path-safety.ps1')) {
+            $sourceHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
+            if ((Get-FileHash -LiteralPath (Join-Path $runtime $name)).Hash -ne $sourceHash) {
+                throw "The runtime did not get the packaged copy of $name."
+            }
+        }
+        $runtimeManifest = Join-Path $runtime 'runtime-plugin.json'
+        $installedVersion = (Get-Content -LiteralPath $runtimeManifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        # A daemon heartbeat may be absent while the runtime remains installed.
+        Remove-Item -LiteralPath (Join-Path $runtime 'status.json')
+        foreach ($action in @('launch-codex', 'safe-disable')) {
+            [IO.File]::WriteAllText((Join-Path $runtime "$action.ps1"), $probe)
+            $null = & powershell.exe @managerArgs -Action $action
+            if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText($marker) -ne $runtime) {
+                throw "The runtime script was not preferred: $action"
+            }
+            Remove-Item -LiteralPath $marker, (Join-Path $runtime "$action.ps1")
+        }
+        Copy-Item -LiteralPath $runtimeManifest -Destination $manifestPath -Force
+        $output = & powershell.exe @managerArgs -Action status | Out-String
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch 'PluginVersionMismatch\s*:\s*False' -or
+            $output -notmatch ('RuntimeVersion\s*:\s*' + [regex]::Escape($installedVersion))) {
+            throw "Status did not recognize matching versions with the service stopped.`n$output"
+        }
+        foreach ($action in @('launch-codex', 'safe-disable')) {
+            $null = & powershell.exe @managerArgs -Action $action
+            if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText($marker) -ne (Join-Path $plugin 'scripts')) {
+                throw "Matching plugin fallback did not run: $action"
+            }
+            Remove-Item -LiteralPath $marker
+        }
+        Remove-Item -LiteralPath $manifestPath
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell.exe @managerArgs -Action launch-codex 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($code -eq 0 -or $output -notmatch 'could not be verified' -or (Test-Path -LiteralPath $marker)) {
+            throw "Unknown plugin version did not block the launcher.`n$output"
+        }
+    }
+    finally {
+        $full = [IO.Path]::GetFullPath($root)
+        $prefix = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
+        if ($full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $full)) {
+            Remove-Item -LiteralPath $full -Recurse -Force
+        }
+    }
+}
+
+Test-ManagerLauncherRouting
+if ($LauncherOnly) { Write-Output 'STARTUP MANAGER LAUNCHER ROUTING PASSED'; return }
 
 $tokens = $null
 $errors = $null
