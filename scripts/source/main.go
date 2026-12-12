@@ -24,10 +24,12 @@ type localSettingsPayload struct {
 // official backend while cleanup is retried; if that setting cannot be read
 // back, the worker must stop before constructing a recovery controller.
 type startupFailOpenResult struct {
-	Config      Config
-	Reason      string
-	CleanupErr  error
-	CanContinue bool
+	Config              Config
+	Reason              string
+	Detail              string
+	ReplaceStaleBackend bool
+	CleanupErr          error
+	CanContinue         bool
 }
 
 func completeStartupFailOpen(ctx context.Context, configPath, dataDir string, config Config) startupFailOpenResult {
@@ -59,26 +61,48 @@ func completeStartupFailOpen(ctx context.Context, configPath, dataDir string, co
 }
 
 // prepareSharedBackendAtStartup is the single startup gate before the
-// controller can call Ensure. A failed owned backend is disabled first;
-// first-time enablement with no stale endpoint evidence remains eligible for
-// normal preparation.
+// controller can call Ensure. A failed current-boot backend is disabled first.
 func prepareSharedBackendAtStartup(ctx context.Context, configPath, dataDir string, config Config) startupFailOpenResult {
 	result := startupFailOpenResult{Config: config, CanContinue: true}
 	if !config.SharedAppServerEnabled {
 		return result
 	}
 	manager := newSharedServerManager(config, dataDir, nil)
-	if err := manager.checkSharedServerStartupState(ctx); err == nil {
+	replace, err := manager.checkSharedServerStartupState(ctx)
+	if err == nil {
+		result.ReplaceStaleBackend = replace
 		return result
-	} else {
-		result.Reason = controllerFailureReason(DispatchResult{}, err)
 	}
+	result.Reason = controllerFailureReason(DispatchResult{}, err)
+	result.Detail = sharedChannelDetail(err)
 	_ = recordSharedUnavailable(dataDir, result.Reason)
 	failOpenResult := completeStartupFailOpen(ctx, configPath, dataDir, config)
 	result.Config = failOpenResult.Config
 	result.CleanupErr = failOpenResult.CleanupErr
 	result.CanContinue = failOpenResult.CanContinue
 	return result
+}
+
+func writeStartupFailureStatus(dataDir string, config Config, reason, detail string, logger *safeLogger) {
+	if detail == "" {
+		return
+	}
+	status := StatusSnapshot{
+		BuildSourceHash:          buildSourceHash,
+		DesktopLaunchMode:        "process_scoped",
+		Version:                  appVersion,
+		PID:                      os.Getpid(),
+		SharedAppServerEnabled:   config.SharedAppServerEnabled,
+		SharedAppServerRequested: config.SharedAppServerRequested,
+		ControllerState:          reason,
+		LastError:                reason,
+		StartupFailureCategory:   reason,
+		StartupFailureDetail:     detail,
+		LogPath:                  logger.path,
+	}
+	if err := writeJSONAtomic(filepath.Join(dataDir, "status.json"), status); err != nil {
+		logger.Printf("startup status write failed category=%s detail=%s", reason, detail)
+	}
 }
 
 const (
@@ -180,6 +204,7 @@ func main() {
 	// locked. Resolve that durable marker before any readiness or Ensure call so
 	// an old enabled setting can never recreate a dead endpoint on this startup.
 	startupFailOpenReason := ""
+	startupFailureDetail := ""
 	if _, markerErr := os.Stat(filepath.Join(dataDir, sharedFailOpenMarkerName)); markerErr == nil {
 		startupFailOpenReason = "shared_app_server_startup_recovery"
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -209,50 +234,71 @@ func main() {
 	// restarts. Removing it first creates a needless disconnect window for the
 	// visible Codex Desktop; Prepare adopts or repairs it after the worker starts.
 	var prepareErr error
+	var replaceStaleBackend bool
 	if config.SharedAppServerEnabled {
 		startupCtx, startupCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		startupResult := prepareSharedBackendAtStartup(startupCtx, configPath, dataDir, config)
 		startupCancel()
+		replaceStaleBackend = startupResult.ReplaceStaleBackend
 		if startupResult.Reason != "" {
 			startupFailOpenReason = startupResult.Reason
+			startupFailureDetail = startupResult.Detail
 			config = startupResult.Config
 			if !startupResult.CanContinue {
-				logger.Printf("shared app-server startup fail-open remains incomplete category=%s", startupFailOpenReason)
+				logger.Printf("shared app-server startup fail-open remains incomplete category=%s detail=%s", startupFailOpenReason, startupFailureDetail)
+				writeStartupFailureStatus(dataDir, config, startupFailOpenReason, startupFailureDetail, logger)
 				return
 			}
 			if startupResult.CleanupErr != nil {
 				logger.Printf("shared app-server startup fail-open cleanup failed category=%s", startupFailOpenReason)
 			}
-			logger.Printf("shared app-server disabled after startup health failure category=%s", startupFailOpenReason)
+			logger.Printf("shared app-server disabled after startup health failure category=%s detail=%s", startupFailOpenReason, startupFailureDetail)
 		}
 	}
 	runner := newAppResumeRunner(config, dataDir, logger)
 	if config.SharedAppServerEnabled || len(discoverSessionRoots(config)) > 0 {
 		prepareCtx, prepareCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		prepareErr = runner.Prepare(prepareCtx)
+		if replaceStaleBackend {
+			logger.Printf("shared app-server startup repair detail=previous_boot_record")
+			latest, readErr := loadOrCreateConfig(configPath)
+			prepareErr = readErr
+			if readErr == nil {
+				config = latest
+				if config.SharedAppServerEnabled {
+					prepareErr = ensureSharedServer(prepareCtx, manager)
+				}
+			}
+		} else {
+			prepareErr = runner.Prepare(prepareCtx)
+		}
 		prepareCancel()
 	}
 	prepareReason := controllerFailureReason(DispatchResult{}, prepareErr)
 	if config.SharedAppServerEnabled && prepareErr != nil && controllerFailureNeedsFailOpen(prepareReason) {
 		startupFailOpenReason = prepareReason
+		startupFailureDetail = sharedChannelDetail(prepareErr)
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		failOpenResult := completeStartupFailOpen(cleanupCtx, configPath, dataDir, config)
 		cleanupCancel()
 		config = failOpenResult.Config
 		if !failOpenResult.CanContinue {
-			logger.Printf("shared app-server fail-open remains incomplete category=%s", prepareReason)
+			logger.Printf("shared app-server fail-open remains incomplete category=%s detail=%s", prepareReason, startupFailureDetail)
+			writeStartupFailureStatus(dataDir, config, prepareReason, startupFailureDetail, logger)
 			return
 		}
 		if failOpenResult.CleanupErr != nil {
 			logger.Printf("shared app-server fail-open cleanup failed category=%s", prepareReason)
 		}
-		logger.Printf("shared app-server disabled after startup failure category=%s", prepareReason)
+		logger.Printf("shared app-server disabled after startup failure category=%s detail=%s", prepareReason, startupFailureDetail)
 	}
 	daemon, err := newDaemon(config, dataDir, logger, runner)
 	if err != nil {
 		logger.Printf("startup failed category=state")
+		writeStartupFailureStatus(dataDir, config, startupFailOpenReason, startupFailureDetail, logger)
 		return
 	}
+	daemon.startupFailureCategory = startupFailOpenReason
+	daemon.startupFailureDetail = startupFailureDetail
 	if !config.SharedAppServerEnabled {
 		if startupFailOpenReason != "" {
 			daemon.controllerState = startupFailOpenReason
