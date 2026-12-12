@@ -118,7 +118,7 @@ function T([string]$Key) {
 }
 
 $manifest = Read-JsonSafe $manifestPath
-$packageVer = if ($manifest -and $manifest.PSObject.Properties['packageVersion']) { [string]$manifest.packageVersion } else { '1.4.2' }
+$packageVer = if ($manifest -and $manifest.PSObject.Properties['packageVersion']) { [string]$manifest.packageVersion } else { '1.4.3' }
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = T 'title'
