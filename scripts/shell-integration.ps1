@@ -142,7 +142,7 @@ function Register-CodexAutoRetryShellIntegration {
     param(
         [Parameter(Mandatory = $true)][string]$InstallDir,
         [string]$UserProfileRoot = $env:USERPROFILE,
-        [string]$Version = '1.4.3',
+        [string]$Version = '1.4.4',
         [switch]$CreateStartMenuShortcuts = $true,
         [switch]$CreateDesktopShortcut,
         [switch]$RegisterUninstallEntry = $true

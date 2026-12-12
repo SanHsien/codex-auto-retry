@@ -10,6 +10,8 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+## [1.4.4] - 2026-12-12
+
 ## [1.4.3] - 2026-12-12
 
 ### Fixed

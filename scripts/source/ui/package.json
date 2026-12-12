@@ -1,6 +1,6 @@
 {
   "name": "codex-auto-retry-panel",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "private": true,
   "packageManager": "npm@10.9.2",
   "type": "module",
