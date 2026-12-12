@@ -261,6 +261,8 @@ type StatusSnapshot struct {
 	SharedAppServerRequested            bool   `json:"shared_app_server_requested"`
 	ControllerState                     string `json:"controller_state,omitempty"`
 	LastError                           string `json:"last_error,omitempty"`
+	StartupFailureCategory              string `json:"startup_failure_category,omitempty"`
+	StartupFailureDetail                string `json:"startup_failure_detail,omitempty"`
 	MemoryUsageMB                       int64  `json:"memory_usage_mb,omitempty"`
 	MemoryLimitMB                       int    `json:"memory_limit_mb,omitempty"`
 	MemoryGuardTriggered                bool   `json:"memory_guard_triggered,omitempty"`

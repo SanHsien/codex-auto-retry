@@ -37,6 +37,8 @@ type daemon struct {
 	lastScan                            time.Time
 	scanInterval                        time.Duration
 	lastError                           string
+	startupFailureCategory              string
+	startupFailureDetail                string
 	controllerState                     string
 	lastControllerProbe                 time.Time
 	paused                              bool
@@ -1182,6 +1184,8 @@ func (d *daemon) writeStatusLocked(running bool, rootCount int) error {
 		SharedAppServerRequested:            d.config.SharedAppServerRequested,
 		ControllerState:                     d.controllerState,
 		LastError:                           d.lastError,
+		StartupFailureCategory:              d.startupFailureCategory,
+		StartupFailureDetail:                d.startupFailureDetail,
 		MemoryUsageMB:                       memoryBytesToMB(d.memoryUsageBytes),
 		MemoryLimitMB:                       d.config.MemoryLimitMB,
 		MemoryGuardTriggered:                d.memoryGuardTriggered,

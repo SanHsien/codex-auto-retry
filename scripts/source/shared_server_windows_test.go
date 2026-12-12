@@ -700,7 +700,7 @@ func TestStartupSharedServerStateFailsOpenForDeadOwnedProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := prepareSharedBackendAtStartup(context.Background(), configPath, dataDir, config)
-	if result.Reason != "codex_background_channel_unavailable" || !result.CanContinue || result.Config.SharedAppServerEnabled {
+	if result.Reason != "codex_background_channel_unavailable" || result.Detail != "process_not_running" || !result.CanContinue || result.Config.SharedAppServerEnabled {
 		t.Fatalf("startup did not fail open through the main startup gate: %+v", result)
 	}
 	if result.CleanupErr != nil {
@@ -750,7 +750,7 @@ func TestStartupSharedServerStateFailsOpenForMissingOwnedState(t *testing.T) {
 	if _, err := setOwnedSharedEnvironment(dataDir, manager.Endpoint()); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.checkSharedServerStartupState(context.Background()); !errors.Is(err, errSharedServerUnavailable) {
+	if _, err := manager.checkSharedServerStartupState(context.Background()); !errors.Is(err, errSharedServerUnavailable) || sharedChannelDetail(err) != "owned_state_missing" {
 		t.Fatalf("missing owned state was not rejected while its endpoint backup remained: %v", err)
 	}
 	if _, err := failOpenSharedAppServer(context.Background(), configPath, dataDir, config); err != nil {
@@ -861,7 +861,7 @@ func TestStartupSharedServerStateKeepsHealthyOwnedBackendForAdoption(t *testing.
 	if err := writeJSONAtomic(statePath, state); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.checkSharedServerStartupState(context.Background()); err != nil {
+	if replace, err := manager.checkSharedServerStartupState(context.Background()); err != nil || replace {
 		t.Fatalf("healthy owned backend was rejected before adoption: %v", err)
 	}
 	var retained sharedServerState
@@ -911,7 +911,7 @@ func TestStartupSharedServerStateFailsOpenWhenOwnedEndpointStopsListening(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.checkSharedServerStartupState(context.Background()); !errors.Is(err, errSharedServerUnavailable) {
+	if _, err := manager.checkSharedServerStartupState(context.Background()); !errors.Is(err, errSharedServerUnavailable) || sharedChannelDetail(err) != "endpoint_unresponsive" {
 		t.Fatalf("unresponsive owned endpoint was not rejected before Ensure: %v", err)
 	}
 }

@@ -420,7 +420,7 @@ func (c *sharedAppServerController) preflight(ctx context.Context, parentNotifie
 		}
 		return retryLaterResult("shared_app_server_disabled", parentNotified), false, desktopUnknown, nil
 	}
-	if err := c.ensureSharedServer(ctx); err != nil {
+	if err := ensureSharedServer(ctx, c.server); err != nil {
 		return DispatchResult{}, false, desktopUnknown, err
 	}
 	state, err = c.checker.State(ctx)
@@ -440,7 +440,7 @@ func (c *sharedAppServerController) preflight(ctx context.Context, parentNotifie
 	case desktopSharedServer:
 		return DispatchResult{}, true, state, nil
 	default:
-		return DispatchResult{}, false, state, errSharedServerUnavailable
+		return DispatchResult{}, false, state, sharedChannelError{detail: "desktop_transport_unrecognized"}
 	}
 }
 
@@ -452,11 +452,11 @@ func (c *sharedAppServerController) officialIPCReady(ctx context.Context) bool {
 	return err == nil && ready
 }
 
-func (c *sharedAppServerController) ensureSharedServer(ctx context.Context) error {
-	if err := c.server.Ensure(ctx); err != nil {
+func ensureSharedServer(ctx context.Context, server sharedServer) error {
+	if err := server.Ensure(ctx); err != nil {
 		return err
 	}
-	owner, ok := c.server.(sharedEnvironmentOwner)
+	owner, ok := server.(sharedEnvironmentOwner)
 	if !ok {
 		return nil
 	}

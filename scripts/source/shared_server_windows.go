@@ -38,6 +38,25 @@ var (
 	errSharedServerMigrationDeferred = errors.New("shared Codex app-server migration is waiting for Codex to close")
 )
 
+// Only fixed detail codes are exposed in startup diagnostics.
+type sharedChannelError struct {
+	detail string
+}
+
+func (e sharedChannelError) Error() string {
+	return errSharedServerUnavailable.Error() + ": " + e.detail
+}
+
+func (e sharedChannelError) Unwrap() error { return errSharedServerUnavailable }
+
+func sharedChannelDetail(err error) string {
+	var failure sharedChannelError
+	if errors.As(err, &failure) {
+		return failure.detail
+	}
+	return ""
+}
+
 type sharedServerState struct {
 	PID            int       `json:"pid"`
 	Endpoint       string    `json:"endpoint"`
@@ -76,10 +95,15 @@ func (m *sharedServerManager) sharedServerStateOwnedByPlugin(state sharedServerS
 }
 
 func (m *sharedServerManager) sharedServerStateOwnedForCleanup(state sharedServerState) bool {
+	return sharedServerHasOwnerRecord(state) &&
+		state.ExecutableHash == cachedExecutableHash(state.Executable)
+}
+
+func sharedServerHasOwnerRecord(state sharedServerState) bool {
 	return state.Owner == sharedServerOwner && strings.TrimSpace(state.Version) != "" &&
 		validSharedServerEndpoint(state.Endpoint, endpointPort(state.Endpoint)) &&
 		filepath.IsAbs(state.CodexHome) && state.Executable != "" &&
-		state.ExecutableHash != "" && state.ExecutableHash == cachedExecutableHash(state.Executable)
+		state.ExecutableHash != ""
 }
 
 func (m *sharedServerManager) adoptSharedServerState(state *sharedServerState) error {
@@ -236,10 +260,10 @@ func (m *sharedServerManager) Ensure(ctx context.Context) error {
 	}
 	executable, err := findCodexExecutable()
 	if err != nil {
-		return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
+		return sharedChannelError{detail: "executable_not_found"}
 	}
 	if err := m.start(executable); err != nil {
-		return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
+		return fmt.Errorf("%w: %v", sharedChannelError{detail: "process_start_failed"}, err)
 	}
 	started := true
 	cleanup := func(err error) error {
@@ -255,13 +279,19 @@ func (m *sharedServerManager) Ensure(ctx context.Context) error {
 		cancel()
 		if err == nil {
 			state, stateErr := m.readState()
-			if stateErr == nil && m.sharedServerStateOwnedByPlugin(state) && m.ownsProcess(ctx, state) {
-				if err := m.adoptSharedServerState(&state); err != nil {
-					return cleanup(fmt.Errorf("adopt shared app-server state: %w", err))
-				}
-				return nil
+			if stateErr != nil {
+				return cleanup(sharedChannelError{detail: "started_state_unreadable"})
 			}
-			return cleanup(errSharedServerUnavailable)
+			if !m.sharedServerStateOwnedByPlugin(state) {
+				return cleanup(sharedChannelError{detail: "started_state_ownership_unverified"})
+			}
+			if !m.ownsProcess(ctx, state) {
+				return cleanup(sharedChannelError{detail: "started_process_ownership_unverified"})
+			}
+			if err := m.adoptSharedServerState(&state); err != nil {
+				return cleanup(fmt.Errorf("adopt shared app-server state: %w", err))
+			}
+			return nil
 		}
 		select {
 		case <-ctx.Done():
@@ -269,7 +299,7 @@ func (m *sharedServerManager) Ensure(ctx context.Context) error {
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	return cleanup(errSharedServerUnavailable)
+	return cleanup(sharedChannelError{detail: "started_endpoint_unresponsive"})
 }
 
 func (m *sharedServerManager) refreshConfiguredPort() {
@@ -360,7 +390,7 @@ func checkSharedServerPort(port int) error {
 	if isWindowsPortOccupiedError(err) {
 		return fmt.Errorf("%w: port=%d", errSharedServerPortConflict, port)
 	}
-	return fmt.Errorf("%w: %v", errSharedServerUnavailable, err)
+	return fmt.Errorf("%w: %v", sharedChannelError{detail: "port_check_failed"}, err)
 }
 
 func isWindowsPortReservedError(err error) bool {

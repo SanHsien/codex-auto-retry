@@ -10,6 +10,9 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Fixed
+- After a Windows reboot, the watchdog tries to start and verify a replacement shared backend when it confirms the recorded process is from a previous boot. Startup failures retain their existing category and include a detailed reason in the log and `status.json`.
+
 ## [1.4.1] - 2026-12-11
 
 ### Fixed

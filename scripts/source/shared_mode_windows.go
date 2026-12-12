@@ -46,6 +46,9 @@ type sharedEnvironmentResult struct {
 // These probes are variables so the startup boundary can be tested without
 // launching Codex or depending on a particular PID in the test process.
 var startupSharedServerProcessIsRunning = processIsRunning
+var startupSharedServerBootTime = func() time.Time {
+	return time.Now().Add(-windows.DurationSinceBoot())
+}
 var startupSharedServerOwnershipProbe = func(ctx context.Context, manager *sharedServerManager, state sharedServerState) bool {
 	return manager.ownsProcess(ctx, state)
 }
@@ -72,67 +75,98 @@ var stopSharedServerForFailOpen = func(ctx context.Context, dataDir string, conf
 	return newSharedServerManager(config, dataDir, nil).StopOwned(ctx)
 }
 
-// checkSharedServerStartupState is deliberately read-only. Ensure may start a
-// new server when its old state is stale, but startup must first decide whether
-// that state is a failed plugin-owned backend and fail open before doing so.
-// Missing state is allowed only when there is no endpoint or ownership backup
-// to clean up. That is the first-enable path used by the installer; a stale
-// endpoint or backup turns the same missing-state condition into fail-open.
-func (m *sharedServerManager) checkSharedServerStartupState(ctx context.Context) error {
+// checkSharedServerStartupState reports whether Ensure should replace a
+// previous-boot record. It leaves the record in place until a new launch
+// publishes its own state, and never uses staleness to authorize termination.
+func (m *sharedServerManager) checkSharedServerStartupState(ctx context.Context) (bool, error) {
 	if m == nil {
-		return nil
+		return false, nil
 	}
 	state, err := m.readState()
-	if errors.Is(err, os.ErrNotExist) {
-		if m.ownedEnvironmentBackupMatchesCurrent() {
-			return fmt.Errorf("%w: owned shared-server state is missing", errSharedServerUnavailable)
-		}
-		if present, presentErr := m.nonemptySharedEnvironmentPresent(); presentErr != nil {
-			return fmt.Errorf("%w: shared-server environment could not be checked", errSharedServerUnavailable)
-		} else if present {
-			return fmt.Errorf("%w: shared-server environment has no owned state", errSharedAppServerEnvironmentConflict)
-		}
-		return nil
-	}
 	if err != nil {
-		// An unreadable state file is not enough proof to terminate a process. A
-		// matching environment backup still proves the endpoint was published by
-		// this plugin, so cleanup can consume that backup. Even without that
-		// proof, startup must fail open rather than let Ensure publish a second
-		// endpoint beside an unreadable ownership record.
+		missing := errors.Is(err, os.ErrNotExist)
 		if m.ownedEnvironmentBackupMatchesCurrent() {
-			return fmt.Errorf("%w: owned shared-server state is unreadable", errSharedServerUnavailable)
+			if missing {
+				return false, sharedChannelError{detail: "owned_state_missing"}
+			}
+			return false, sharedChannelError{detail: "owned_state_unreadable"}
 		}
 		if present, presentErr := m.nonemptySharedEnvironmentPresent(); presentErr != nil {
-			return fmt.Errorf("%w: shared-server environment could not be checked", errSharedServerUnavailable)
+			return false, sharedChannelError{detail: "environment_check_failed"}
 		} else if present {
-			return fmt.Errorf("%w: shared-server environment has no owned state", errSharedAppServerEnvironmentConflict)
+			return false, errSharedAppServerEnvironmentConflict
 		}
-		return fmt.Errorf("%w: shared-server state is unreadable", errSharedServerUnavailable)
-	}
-	if !m.sharedServerStateOwnedForCleanup(state) {
-		if present, presentErr := m.nonemptySharedEnvironmentPresent(); presentErr != nil {
-			return fmt.Errorf("%w: shared-server environment could not be checked", errSharedServerUnavailable)
-		} else if present {
-			return fmt.Errorf("%w: shared-server environment has no owned state", errSharedAppServerEnvironmentConflict)
+		if missing {
+			return false, nil
 		}
-		return fmt.Errorf("%w: shared-server state is not owned by this plugin", errSharedServerUnavailable)
+		return false, sharedChannelError{detail: "state_unreadable"}
 	}
-	if !startupSharedServerProcessIsRunning(state.PID) {
-		return fmt.Errorf("%w: owned shared-server process is not running", errSharedServerUnavailable)
+	running := startupSharedServerProcessIsRunning(state.PID)
+	stale := m.previousBootRecord(state, running)
+	owned := !stale && m.sharedServerStateOwnedForCleanup(state)
+	if !owned {
+		present, envErr := m.nonemptySharedEnvironmentPresent()
+		if envErr != nil {
+			return false, sharedChannelError{detail: "environment_check_failed"}
+		}
+		if stale && !present {
+			return true, nil
+		}
+		// A legacy persistent route must pass the original fail-open checks
+		// before it can be restored. Staleness is not proof of route ownership.
+		if stale {
+			owned = m.sharedServerStateOwnedForCleanup(state)
+		}
+		if !owned && present {
+			return false, errSharedAppServerEnvironmentConflict
+		}
+		if !owned {
+			switch {
+			case !validSharedServerEndpoint(state.Endpoint, endpointPort(state.Endpoint)):
+				return false, sharedChannelError{detail: "state_endpoint_invalid"}
+			case sharedServerHasOwnerRecord(state):
+				return false, sharedChannelError{detail: "state_executable_unverified"}
+			default:
+				return false, sharedChannelError{detail: "state_ownership_unverified"}
+			}
+		}
+	}
+	if !running {
+		return false, sharedChannelError{detail: "process_not_running"}
 	}
 	if !startupSharedServerOwnershipProbe(ctx, m, state) {
-		return fmt.Errorf("%w: shared-server process ownership could not be verified", errSharedServerUnavailable)
-	}
-	if !validSharedServerEndpoint(state.Endpoint, endpointPort(state.Endpoint)) {
-		return fmt.Errorf("%w: owned shared-server endpoint is invalid", errSharedServerUnavailable)
+		return false, sharedChannelError{detail: "process_ownership_unverified"}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := startupSharedServerEndpointProbe(probeCtx, state.Endpoint); err != nil {
-		return fmt.Errorf("%w: owned shared-server endpoint is not listening", errSharedServerUnavailable)
+		return false, sharedChannelError{detail: "endpoint_unresponsive"}
 	}
-	return nil
+	return false, nil
+}
+
+func (m *sharedServerManager) previousBootRecord(state sharedServerState, running bool) bool {
+	if !sharedServerHasOwnerRecord(state) || !filepath.IsAbs(state.Executable) ||
+		!m.SupportsHome(state.CodexHome) || state.StartedAt.IsZero() || uint64(state.PID) > uint64(^uint32(0)) {
+		return false
+	}
+	boot := startupSharedServerBootTime()
+	if boot.IsZero() || !state.StartedAt.Before(boot.Add(-sharedServerProcessStartTolerance)) {
+		return false
+	}
+	if !running {
+		return true
+	}
+	// Explicitly distinguish a newer process from a PID that could not be
+	// queried. In the latter case the existing ownership gate still applies.
+	handle, err := openSharedServerProcess(state.PID, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(handle)
+	var created, exited, kernel, user windows.Filetime
+	return windows.GetProcessTimes(handle, &created, &exited, &kernel, &user) == nil &&
+		created != (windows.Filetime{}) && !time.Unix(0, created.Nanoseconds()).Before(boot)
 }
 
 func (m *sharedServerManager) nonemptySharedEnvironmentPresent() (bool, error) {
