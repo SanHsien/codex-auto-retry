@@ -7,13 +7,15 @@ if (-not (Test-Path -LiteralPath $manager -PathType Leaf)) { throw 'startup-mana
 
 function Test-ManagerLauncherRouting {
     $root = Join-Path $env:TEMP ('codex-auto-retry-launcher-routing-' + [guid]::NewGuid().ToString('N'))
-    $runtime = Join-Path $root 'local\CodexAutoRetry'
+    # Exercise equivalent path spellings across the parent and child processes.
+    $localRoot = Join-Path $root '.\local'
+    $runtime = Join-Path $localRoot 'CodexAutoRetry'
     $plugin = Join-Path $root 'profile\plugins\codex-auto-retry'
     $marker = Join-Path $runtime 'script-ran.txt'
     $manifestPath = Join-Path $plugin '.codex-plugin\plugin.json'
     $managerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
         (Join-Path $runtime 'startup-manager.ps1'), '-UserProfileRoot', (Join-Path $root 'profile'),
-        '-LocalAppDataRoot', (Join-Path $root 'local'))
+        '-LocalAppDataRoot', $localRoot)
     try {
         New-Item -ItemType Directory -Force -Path $runtime, (Join-Path $plugin 'scripts'), (Split-Path -Parent $manifestPath) | Out-Null
         foreach ($name in @('startup-manager.ps1', 'startup-approval.ps1', 'shared-server-status.ps1', 'path-safety.ps1')) {
@@ -23,10 +25,10 @@ function Test-ManagerLauncherRouting {
         [IO.File]::WriteAllText($manifestPath, '{"name":"codex-auto-retry","version":"1.2.0"}')
         $probe = @'
 param($DataDir)
-[IO.File]::WriteAllText((Join-Path $DataDir 'script-ran.txt'), $PSScriptRoot)
+[IO.File]::WriteAllText((Join-Path $DataDir 'script-ran.txt'), '{0}')
 '@
         foreach ($name in @('launch-codex.ps1', 'safe-disable.ps1')) {
-            [IO.File]::WriteAllText((Join-Path $plugin "scripts\$name"), $probe)
+            [IO.File]::WriteAllText((Join-Path $plugin "scripts\$name"), ($probe -f 'plugin'))
         }
         foreach ($action in @('launch-codex', 'safe-disable')) {
             $ErrorActionPreference = 'Continue'
@@ -45,7 +47,7 @@ param($DataDir)
 
         . (Join-Path $PSScriptRoot 'shell-integration.ps1')
         Copy-CodexAutoRetrySupportFiles -ScriptsRoot $PSScriptRoot -InstallDir $runtime
-        foreach ($name in @('launch-codex.ps1', 'shared-server-status.ps1', 'path-safety.ps1')) {
+        foreach ($name in @('launch-codex.ps1', 'safe-disable.ps1', 'shared-server-status.ps1', 'path-safety.ps1')) {
             $sourceHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
             if ((Get-FileHash -LiteralPath (Join-Path $runtime $name)).Hash -ne $sourceHash) {
                 throw "The runtime did not get the packaged copy of $name."
@@ -56,9 +58,10 @@ param($DataDir)
         # A daemon heartbeat may be absent while the runtime remains installed.
         Remove-Item -LiteralPath (Join-Path $runtime 'status.json')
         foreach ($action in @('launch-codex', 'safe-disable')) {
-            [IO.File]::WriteAllText((Join-Path $runtime "$action.ps1"), $probe)
+            [IO.File]::WriteAllText((Join-Path $runtime "$action.ps1"), ($probe -f 'runtime'))
             $null = & powershell.exe @managerArgs -Action $action
-            if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText($marker) -ne $runtime) {
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $marker -PathType Leaf) -or
+                [IO.File]::ReadAllText($marker) -cne 'runtime') {
                 throw "The runtime script was not preferred: $action"
             }
             Remove-Item -LiteralPath $marker, (Join-Path $runtime "$action.ps1")
@@ -71,7 +74,8 @@ param($DataDir)
         }
         foreach ($action in @('launch-codex', 'safe-disable')) {
             $null = & powershell.exe @managerArgs -Action $action
-            if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText($marker) -ne (Join-Path $plugin 'scripts')) {
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $marker -PathType Leaf) -or
+                [IO.File]::ReadAllText($marker) -cne 'plugin') {
                 throw "Matching plugin fallback did not run: $action"
             }
             Remove-Item -LiteralPath $marker

@@ -10,6 +10,9 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Fixed
+- The release archive's Startup Manager smoke test verifies which launcher ran, avoiding false failures when equivalent Windows paths are spelled differently.
+
 ## [1.4.2] - 2026-12-12
 
 ### Fixed
