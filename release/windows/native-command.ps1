@@ -17,15 +17,17 @@ namespace CodexAutoRetry {
     }
     public static class ReleaseCommand {
         private sealed class Capture { public string Text; public bool Truncated; }
-        private static async Task<Capture> Read(StreamReader reader, int limit) {
+        private static async Task<Capture> Read(StreamReader reader, int limit, bool keepTail) {
             var buffer = new char[4096];
             var text = new StringBuilder();
             bool truncated = false;
             int n;
             while ((n = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0) {
+                int overflow = Math.Max(0, text.Length + n - limit);
+                if (keepTail && overflow > 0) text.Remove(0, overflow);
                 int keep = Math.Min(n, limit - text.Length);
                 text.Append(buffer, 0, keep);
-                truncated |= keep != n;
+                truncated |= overflow > 0;
             }
             return new Capture { Text = text.ToString(), Truncated = truncated };
         }
@@ -41,7 +43,7 @@ namespace CodexAutoRetry {
             text.Append('\\', slashes * 2); text.Append('"');
             return text.ToString();
         }
-        public static CommandResult Run(string path, string[] args, int timeout) {
+        public static CommandResult Run(string path, string[] args, int timeout, bool windowsPowerShellInstaller) {
             var result = new CommandResult();
             using (var process = new Process()) {
                 bool started = false;
@@ -51,13 +53,19 @@ namespace CodexAutoRetry {
                 process.StartInfo.CreateNoWindow = true;
                 process.StartInfo.RedirectStandardOutput = true;
                 process.StartInfo.RedirectStandardError = true;
-                process.StartInfo.StandardOutputEncoding = new UTF8Encoding(false);
-                process.StartInfo.StandardErrorEncoding = new UTF8Encoding(false);
                 try {
+                    Encoding encoding = new UTF8Encoding(false);
+                    if (windowsPowerShellInstaller) {
+                        // Match native PowerShell invocation: 5.1 rebuilds its module path at startup.
+                        process.StartInfo.EnvironmentVariables.Remove("PSModulePath");
+                        encoding = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+                    }
+                    process.StartInfo.StandardOutputEncoding = encoding;
+                    process.StartInfo.StandardErrorEncoding = encoding;
                     process.Start();
                     started = true;
-                    var stdout = Read(process.StandardOutput, 4 * 1024 * 1024);
-                    var stderr = Read(process.StandardError, 32768);
+                    var stdout = Read(process.StandardOutput, windowsPowerShellInstaller ? 32768 : 4 * 1024 * 1024, windowsPowerShellInstaller);
+                    var stderr = Read(process.StandardError, 32768, windowsPowerShellInstaller);
                     if (!process.WaitForExit(timeout)) {
                         result.Failure = "timeout";
                         // This handle belongs only to the diagnostic/install child.
@@ -67,11 +75,12 @@ namespace CodexAutoRetry {
                     if (process.HasExited) result.ExitCode = process.ExitCode;
                     if (!Task.WaitAll(new Task[] { stdout, stderr }, 5000)) {
                         result.Failure = "output_timeout";
-                    } else {
-                        result.Output = stdout.Result.Text;
-                        result.ErrorOutput = stderr.Result.Text;
-                        if (stdout.Result.Truncated) result.Failure = "output_limit";
                     }
+                    if (stdout.Status == TaskStatus.RanToCompletion) {
+                        result.Output = stdout.Result.Text;
+                        if (!windowsPowerShellInstaller && stdout.Result.Truncated) result.Failure = "output_limit";
+                    }
+                    if (stderr.Status == TaskStatus.RanToCompletion) result.ErrorOutput = stderr.Result.Text;
                 } catch {
                     if (result.Failure == "") result.Failure = "process_io";
                 } finally {

@@ -26,6 +26,42 @@ function Get-UpgradeRuntimeFileNames {
     }
 }
 
+function Resolve-UpgradeMarketplacePath {
+    param([string]$Path, [string]$ProfileRoot)
+    $full = Get-FullPath $Path
+    $agents = Join-Path (Get-FullPath $ProfileRoot) '.agents'
+    $relative = 'plugins\marketplace.json'
+    if ($full -ieq (Join-Path $agents $relative)) {
+        Assert-UpgradePlainPath $ProfileRoot
+        if (Test-Path -LiteralPath $agents -PathType Container) {
+            $item = Get-Item -LiteralPath $agents -Force
+            if ($item.LinkType -eq 'Junction') {
+                # Use the physical destination for the operation. Only this exact profile
+                # directory may redirect; the destination and its children must be plain.
+                $targets = @($item.Target)
+                if ($targets.Count -ne 1 -or $targets[0] -notmatch '^[A-Za-z]:\\') {
+                    throw '外掛清單的接合點目的地無效。 / The marketplace junction has an invalid destination.'
+                }
+                $full = Join-Path (Get-FullPath $targets[0]) $relative
+            }
+        }
+    }
+    Assert-UpgradePlainPath $full
+    return $full
+}
+
+function Assert-UpgradePlainTree {
+    param([string]$Path)
+    Assert-UpgradePlainPath $Path
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    foreach ($item in (Get-ChildItem -LiteralPath $Path -Force)) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw '升級備份與還原不接受連結路徑。 / Upgrade backup/restore refuses linked paths.'
+        }
+        if ($item.PSIsContainer) { Assert-UpgradePlainTree $item.FullName }
+    }
+}
+
 function Backup-UpgradeRuntime {
     param([string]$RuntimePath, [string]$TransactionRoot, [string]$RunName = 'CodexAutoRetry')
     Assert-UpgradePlainPath $RuntimePath
@@ -55,11 +91,12 @@ function Backup-UpgradeRuntime {
     Write-JsonAtomic -Path (Join-Path $backup 'snapshot.json') -Value $record
 }
 
-function Restore-UpgradeRuntime {
-    param([string]$RuntimePath, [string]$TransactionRoot, [string]$RunName = 'CodexAutoRetry')
+function Get-VerifiedUpgradeRuntimeSnapshot {
+    param([string]$RuntimePath, [string]$TransactionRoot)
     Assert-UpgradePlainPath $RuntimePath
     Assert-UpgradePlainPath $TransactionRoot
     $backup = Join-Path $TransactionRoot 'runtime-backup'
+    Assert-UpgradePlainPath (Join-Path $backup 'snapshot.json')
     $record = Read-JsonDocument (Join-Path $backup 'snapshot.json')
     if ($null -eq $record -or $record.schema_version -notin @(1, 2)) { throw '執行環境回復快照遺失或無效。 / Runtime rollback snapshot is missing or invalid.' }
     $names = @(Get-UpgradeRuntimeFileNames -SchemaVersion $record.schema_version)
@@ -75,10 +112,19 @@ function Restore-UpgradeRuntime {
         if ($entry.present -and ((-not (Test-Path -LiteralPath $source -PathType Leaf)) -or
             (Get-FileHash -LiteralPath $source).Hash -ne $entry.hash)) { throw '執行環境回復備份的雜湊檢查失敗。 / Runtime rollback backup checksum failed.' }
     }
+    return $record
+}
+
+function Restore-UpgradeRuntime {
+    param([string]$RuntimePath, [string]$TransactionRoot, [Parameter(Mandatory = $true)]$Record, [string]$RunName = 'CodexAutoRetry')
+    $backup = Join-Path $TransactionRoot 'runtime-backup'
     foreach ($entry in $record.files) {
         $target = Join-Path $RuntimePath $entry.name
+        Assert-UpgradePlainPath $target
         if ($entry.present) {
-            Copy-Item -LiteralPath (Join-Path $backup $entry.name) -Destination $target -Force
+            $source = Join-Path $backup $entry.name
+            Assert-UpgradePlainPath $source
+            Copy-Item -LiteralPath $source -Destination $target -Force
             if ((Get-FileHash -LiteralPath $target).Hash -ne $entry.hash) { throw '執行環境回復後驗證失敗。 / Runtime rollback verification failed.' }
         } else {
             Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue

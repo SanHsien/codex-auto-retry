@@ -42,13 +42,19 @@ function Invoke-UpgradeFixture {
     $pluginTarget = Join-Path $pluginParent 'codex-auto-retry'
     $runtimePath = Join-Path $localAppDataPath 'CodexAutoRetry'
     $upgradeJournalPath = Join-Path $runtimePath 'upgrade-journal.json'
-    $marketplacePath = Join-Path $profileRootPath 'marketplace.json'
+    $marketplacePath = Join-Path $profileRootPath '.agents\plugins\marketplace.json'
     $payloadRoot = Join-Path $scenarioRoot 'payload'
     $cli = 'fixture.exe'; $pluginId = 'codex-auto-retry@personal'
     $upgradeLock = $null
     $SkipRuntimeInstall = $false; $SkipPluginRegistration = $false; $EnableSharedAppServer = $false
     $manifest = [pscustomobject]@{packageVersion='0.7.11';pluginVersion='new'}
     New-Item -ItemType Directory -Path $pluginTarget, $runtimePath, (Join-Path $payloadRoot 'scripts') -Force | Out-Null
+    $agentsLink = Join-Path $profileRootPath '.agents'
+    if ($Scenario -eq 'junction-profile') {
+        $agentsStorage = Join-Path $scenarioRoot 'agents-storage'
+        New-Item -ItemType Directory -Path $agentsStorage | Out-Null
+        New-Item -ItemType Junction -Path $agentsLink -Target $agentsStorage | Out-Null
+    }
     foreach ($name in @('launch-codex.ps1', 'path-safety.ps1', 'shared-server-status.ps1')) {
         [IO.File]::WriteAllText((Join-Path $payloadRoot "scripts\$name"), 'new support file')
     }
@@ -85,7 +91,14 @@ function Stop-CodexAutoRetrySharedServerIfUnused { param($DataDir) $script:share
         $script:runValue = $null; $script:approvalBytes = $null
     }
     function Test-CodexDesktopRunning { return $Scenario -eq 'desktop-reopened' -and $script:installCalls -gt 0 }
-    function Stop-RuntimeForUpgrade { param($RuntimePath) $script:stopCalls++; return $true }
+    function Stop-RuntimeForUpgrade {
+        param($RuntimePath, [ref]$RunningBeforeStop)
+        $script:stopCalls++
+        if ($RunningBeforeStop) { $RunningBeforeStop.Value = $Scenario -ne 'fresh-failure' }
+        return $Scenario -ne 'fresh-failure'
+    }
+    $script:restartCalls = 0
+    function Restart-UpgradeWatchdog { param($RuntimePath) $script:restartCalls++ }
     function Register-CodexAutoRetryShellIntegration { param($InstallDir,$UserProfileRoot,$Version,[switch]$CreateDesktopShortcut) }
     function Install-Runtime {
         param($PluginPath,$EnableSharedAppServer)
@@ -172,20 +185,70 @@ function Stop-CodexAutoRetrySharedServerIfUnused { param($DataDir) $script:share
             if ($script:approvalBytes[0] -ne 7) { throw 'Concurrent approval was overwritten.' }
         } elseif ($script:runValue -ne '"old.exe" run' -or $script:approvalBytes[0] -ne 3) { throw 'Startup snapshot was not restored.' }
     }
+    if ($Scenario -eq 'junction-profile') {
+        if ((Read-JsonDocument (Join-Path $agentsStorage 'plugins\marketplace.json')).plugins.Count -ne 0) {
+            throw 'The redirected marketplace was not restored.'
+        }
+        [IO.Directory]::Delete($agentsLink)
+    }
     if ($retained) {
-        # Repair the fixture and exercise the same function used by interrupted
-        # journal recovery. Retrying restoration must be idempotent.
+        if ($Scenario -in @('corrupt-backup', 'cache-rollback-fails') -and $script:restartCalls -ne 1) {
+            throw "Failed rollback did not restore watchdog availability: $Scenario"
+        }
+        if ($Scenario -eq 'corrupt-backup' -and $script:stopCalls -ne 1) {
+            throw 'Rollback tried to stop the watchdog before validating its backup.'
+        }
+        $recovery = @{
+            Journal = Read-UpgradeJournal $upgradeJournalPath
+            PluginTarget = $pluginTarget; MarketplacePath = $marketplacePath; ProfileRoot = $profileRootPath
+            JournalPath = $upgradeJournalPath; RuntimePath = $runtimePath
+            Cli = $cli; PluginId = $pluginId; PayloadRoot = $payloadRoot
+        }
+        if ($Scenario -in @('corrupt-backup', 'cache-rollback-fails')) {
+            $script:stopCalls = 0; $script:restartCalls = 0
+            $recoveryError = ''
+            try { Repair-InterruptedUpgrade @recovery } catch { $recoveryError = $_.Exception.Message }
+            if (-not $recoveryError -or -not (Test-Path -LiteralPath $upgradeJournalPath)) {
+                throw "Interrupted recovery did not preserve its failure and journal: $Scenario"
+            }
+            $expectedStops = if ($Scenario -eq 'cache-rollback-fails') { 1 } else { 0 }
+            if ($script:stopCalls -ne $expectedStops -or $script:restartCalls -ne $expectedStops) {
+                throw "Interrupted recovery left the watchdog stopped or stopped it before validation: $Scenario"
+            }
+        }
+        # Retrying after the underlying problem is fixed must be idempotent.
         if ($Scenario -eq 'corrupt-backup') { [IO.File]::WriteAllText((Join-Path $transactionRoot 'runtime-backup\settings.ps1'), 'old runtime') }
         $Scenario = 'recovered'
-        $saved = Read-UpgradeJournal $upgradeJournalPath
-        Restore-IncompleteUpgrade -Journal $saved -PluginTarget $pluginTarget -MarketplacePath $marketplacePath -JournalPath $upgradeJournalPath -RuntimePath $runtimePath -Cli $cli -PluginId $pluginId
+        Repair-InterruptedUpgrade @recovery
         if (Test-Path -LiteralPath $upgradeJournalPath) { throw 'Successful journal recovery remained incomplete.' }
+    }
+}
+
+function Test-LinkedMarketplaceChild {
+    $profile = Join-Path $testRoot 'linked-child-profile'
+    $storage = Join-Path $testRoot 'linked-child-storage'
+    $other = Join-Path $testRoot 'linked-child-other'
+    New-Item -ItemType Directory -Path $profile, $storage, $other | Out-Null
+    $agents = Join-Path $profile '.agents'
+    $plugins = Join-Path $storage 'plugins'
+    try {
+        New-Item -ItemType Junction -Path $agents -Target $storage | Out-Null
+        New-Item -ItemType Junction -Path $plugins -Target $other | Out-Null
+        $failure = ''
+        try { $null = Resolve-UpgradeMarketplacePath -Path (Join-Path $agents 'plugins\marketplace.json') -ProfileRoot $profile }
+        catch { $failure = $_.Exception.Message }
+        if ($failure -notmatch 'refuses linked paths') { throw "A junction below .agents was not rejected: $failure" }
+    } finally {
+        if ([IO.Directory]::Exists($plugins)) { [IO.Directory]::Delete($plugins) }
+        if ([IO.Directory]::Exists($agents)) { [IO.Directory]::Delete($agents) }
     }
 }
 try {
     New-Item -ItemType Directory -Path $testRoot | Out-Null
-    foreach ($scenario in @('success-with-warning','verify-fails','fresh-failure','foreign-startup','foreign-approval','corrupt-backup','cache-rollback-fails','desktop-reopened')) { Invoke-UpgradeFixture $scenario }
-    [pscustomobject]@{Status='passed'; Scenarios=8; RuntimeAndSourceRollback=$true; Registry='mocked'; LiveProcesses='untouched'; RetryData='preserved'; InterruptedRecovery='passed'}
+    $scenarios = @('success-with-warning','verify-fails','fresh-failure','foreign-startup','foreign-approval','corrupt-backup','cache-rollback-fails','desktop-reopened','junction-profile')
+    foreach ($scenario in $scenarios) { Invoke-UpgradeFixture $scenario }
+    Test-LinkedMarketplaceChild
+    [pscustomobject]@{Status='passed'; Scenarios=$scenarios.Count; RuntimeAndSourceRollback=$true; Registry='mocked'; LiveProcesses='untouched'; RetryData='preserved'; InterruptedRecovery='passed'}
 }
 finally {
     $root = [IO.Path]::GetFullPath($testRoot)

@@ -70,6 +70,8 @@ jobs:
           .\scripts\path-safety-smoke-test.ps1
           .\scripts\startup-approval-smoke-test.ps1
           .\scripts\supervisor-smoke-test.ps1
+          .\scripts\runtime-install-smoke-test.ps1
+          .\scripts\launch-record-smoke-test.ps1
 
       - name: Validate installer on Windows PowerShell 5.1
         shell: powershell
@@ -77,6 +79,8 @@ jobs:
           .\scripts\installer-cli-smoke-test.ps1
           .\scripts\installer-close-smoke-test.ps1
           .\scripts\upgrade-rollback-smoke-test.ps1
+          .\scripts\runtime-install-smoke-test.ps1
+          .\scripts\launch-record-smoke-test.ps1
 
       - name: Build and verify release archive
         shell: pwsh

@@ -125,11 +125,12 @@ function Invoke-CodexCli {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [ValidateRange(100, 300000)][int]$TimeoutMilliseconds = 60000
+        [ValidateRange(100, 300000)][int]$TimeoutMilliseconds = 60000,
+        [switch]$WindowsPowerShellInstaller
     )
 
     Initialize-ReleaseCommandRunner
-    return [CodexAutoRetry.ReleaseCommand]::Run($Path, $Arguments, $TimeoutMilliseconds)
+    return [CodexAutoRetry.ReleaseCommand]::Run($Path, $Arguments, $TimeoutMilliseconds, [bool]$WindowsPowerShellInstaller)
 }
 
 function Find-CodexCli {

@@ -250,9 +250,13 @@ function Write-CodexLaunchResult {
         [Collections.Generic.List[object]]$RecoveryAttempts)
     $temporary = $null
     try {
-        if (-not (Test-Path -LiteralPath $Runtime -PathType Container) -or (Get-CodexAutoRetryRedirectedPath -Path $Runtime)) { return }
         $target = Join-Path $Runtime 'desktop-launch.json'
-        if (Get-CodexAutoRetryRedirectedPath -Path $target) { return }
+        $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $Runtime -PathType Container) -or
+            (Get-CodexAutoRetryRedirectedPath -Path $Runtime) -or
+            ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw '啟動紀錄路徑不存在或已重新導向。 / Launch record directory is missing or its path is redirected.'
+        }
         $temporary = Join-Path $Runtime ('desktop-launch.' + [Guid]::NewGuid().ToString('N') + '.tmp')
         $record = @{ timestamp = [DateTimeOffset]::UtcNow.ToString('o'); mode = $Mode; reason = $Reason; outcome = $Outcome }
         if ($RouteDetail) { $record.route_detail = $RouteDetail }
@@ -260,7 +264,21 @@ function Write-CodexLaunchResult {
         [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $target) { [IO.File]::Replace($temporary, $target, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $target) }
-    } catch { }
+    } catch {
+        $detail = $_.Exception.Message -replace '[\r\n]+', ' '
+        $line = '{0:o} record_write_failed mode={1} reason={2} outcome={3} script="{4}" detail={5}' -f [DateTimeOffset]::UtcNow, $Mode, $Reason, $Outcome, $PSCommandPath, $detail
+        try {
+            $log = Join-Path $Runtime 'desktop-launch.log'
+            $existingLog = Get-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            if ((Get-CodexAutoRetryRedirectedPath -Path $Runtime) -or
+                ($existingLog -and ($existingLog.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+                throw '啟動日誌路徑已重新導向。 / The launch log path is redirected.'
+            }
+            [IO.File]::AppendAllText($log, $line + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+        } catch {
+            Write-Warning "無法記錄 Codex 啟動結果。 / Could not log the Codex launch result. $line" -WarningAction Continue
+        }
+    }
     finally { if ($temporary -and (Test-Path -LiteralPath $temporary)) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue } }
 }
 

@@ -245,23 +245,37 @@ function Install-Runtime {
     $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script)
     if ($EnableSharedAppServer) { $arguments += '-EnableSharedAppServer' }
     if ($CreateDesktopShortcut) { $arguments += '-CreateDesktopShortcut' }
-    $result = Invoke-CodexCli -Path (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -Arguments $arguments -TimeoutMilliseconds 180000
+    $result = Invoke-CodexCli -Path (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -Arguments $arguments -TimeoutMilliseconds 180000 -WindowsPowerShellInstaller
     if ($result.ExitCode -ne 0) {
-        throw "背景服務安裝失敗（exit=$($result.ExitCode)，category=$(Get-ReleaseCommandFailure $result)）。 / The watchdog installer failed (exit=$($result.ExitCode), category=$(Get-ReleaseCommandFailure $result))."
+        $message = "背景服務安裝失敗（exit=$($result.ExitCode)，category=$(Get-ReleaseCommandFailure $result)）。 / The watchdog installer failed (exit=$($result.ExitCode), category=$(Get-ReleaseCommandFailure $result))."
+        # The bundled installer produces these diagnostics. Codex CLI output stays private.
+        foreach ($stream in @{ stderr = $result.ErrorOutput; stdout = $result.Output }.GetEnumerator()) {
+            $lines = @($stream.Value -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -Last 8)
+            if ($lines.Count) {
+                $tail = $lines -join [Environment]::NewLine
+                if ($tail.Length -gt 2048) { $tail = $tail.Substring($tail.Length - 2048) }
+                $message += [Environment]::NewLine + "[$($stream.Key)]" + [Environment]::NewLine + $tail
+            }
+        }
+        throw $message
     }
     return $result.Output
 }
 
 function Stop-RuntimeForUpgrade {
-    param([string]$RuntimePath)
+    param([string]$RuntimePath, [ref]$RunningBeforeStop)
 
     $watchdog = Join-Path $RuntimePath 'codex-auto-retry.exe'
     $mcp = Join-Path $RuntimePath 'codex-auto-retry-mcp.exe'
     $stopSignal = Join-Path $RuntimePath 'stop.signal'
     $supervisorStop = Join-Path $RuntimePath 'supervisor.stop'
+    Assert-UpgradePlainPath $watchdog
+    Assert-UpgradePlainPath $stopSignal
+    Assert-UpgradePlainPath $supervisorStop
     $watchdogProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop |
         Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $watchdog, [System.StringComparison]::OrdinalIgnoreCase) })
     $wasRunning = $watchdogProcesses.Count -gt 0
+    if ($RunningBeforeStop) { $RunningBeforeStop.Value = $wasRunning }
     if ($wasRunning) {
         New-Item -ItemType Directory -Force -Path $RuntimePath | Out-Null
         New-Item -ItemType File -Force -Path $supervisorStop | Out-Null
@@ -283,6 +297,32 @@ function Stop-RuntimeForUpgrade {
     Remove-Item -LiteralPath $stopSignal -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $supervisorStop -Force -ErrorAction SilentlyContinue
     return $wasRunning
+}
+
+function Restart-UpgradeWatchdog {
+    param([string]$RuntimePath)
+    $watchdog = Join-Path $RuntimePath 'codex-auto-retry.exe'
+    try {
+        Assert-UpgradePlainPath $watchdog
+        foreach ($name in @('stop.signal', 'supervisor.stop')) {
+            $signal = Join-Path $RuntimePath $name
+            Assert-UpgradePlainPath $signal
+            if (Test-Path -LiteralPath $signal) { Remove-Item -LiteralPath $signal -Force }
+        }
+        $running = @(Get-CimInstance Win32_Process -Filter "Name = 'codex-auto-retry.exe'" -ErrorAction Stop |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $watchdog })
+        if ($running.Count -gt 0) { return }
+        Assert-X64PeBinary $watchdog
+        $process = Start-Process -FilePath $watchdog -ArgumentList 'supervise' -WorkingDirectory $RuntimePath -WindowStyle Hidden -PassThru
+        try {
+            if ($process.WaitForExit(1000)) {
+                throw "監護程式啟動後結束（exit=$($process.ExitCode)）。 / The supervisor exited after start (exit=$($process.ExitCode))."
+            }
+        } finally { $process.Dispose() }
+        Write-Step '已重新啟動背景服務。 / The watchdog was restarted.'
+    } catch {
+        Write-Warning "無法重新啟動背景服務。 / Could not restart the watchdog. $($_.Exception.Message)"
+    }
 }
 
 function Test-SafeUpgradeTransactionRoot {
@@ -318,10 +358,13 @@ function Restore-IncompleteUpgrade {
         [Parameter(Mandatory = $true)]$Journal,
         [Parameter(Mandatory = $true)][string]$PluginTarget,
         [Parameter(Mandatory = $true)][string]$MarketplacePath,
+        [Parameter(Mandatory = $true)][string]$ProfileRoot,
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [Parameter(Mandatory = $true)][string]$RuntimePath,
         [string]$Cli = '',
-        [string]$PluginId = ''
+        [string]$PluginId = '',
+        [string]$PayloadRoot = '',
+        [ref]$RuntimeWasRunning
     )
 
     $transactionRoot = Get-FullPath ([string]$Journal.transaction_root)
@@ -336,15 +379,33 @@ function Restore-IncompleteUpgrade {
     if ($marketplaceExisted -and -not (Test-Path -LiteralPath $marketplaceBackup -PathType Leaf)) {
         throw '未完成的升級缺少外掛清單備份，拒絕用猜測的方式回復。 / The incomplete upgrade is missing its marketplace backup; refusing a guessed rollback.'
     }
-    Assert-UpgradePlainPath $transactionRoot
-    Assert-UpgradePlainPath $PluginTarget
-    Assert-UpgradePlainPath $MarketplacePath
+    Assert-UpgradePlainTree $transactionRoot
+    Assert-UpgradePlainTree $PluginTarget
+    Assert-UpgradePlainPath $JournalPath
+    $MarketplacePath = Resolve-UpgradeMarketplacePath -Path $MarketplacePath -ProfileRoot $ProfileRoot
+    if ($Journal.PSObject.Properties['marketplace_path'] -and $Journal.marketplace_path -ine $MarketplacePath) {
+        throw '外掛清單目的地已變更，保留原始交易備份。 / The marketplace destination changed. The original transaction backup was retained.'
+    }
+    $runtimeSnapshot = $null
     if ($Journal.PSObject.Properties['runtime_snapshot'] -and $Journal.runtime_snapshot) {
-        Restore-UpgradeRuntime -RuntimePath $RuntimePath -TransactionRoot $transactionRoot
+        $runtimeSnapshot = Get-VerifiedUpgradeRuntimeSnapshot -RuntimePath $RuntimePath -TransactionRoot $transactionRoot
+    }
+    Assert-ExistingPluginIsOurs -Path $PluginTarget
+    $restoreRegistration = $Journal.PSObject.Properties['registration_attempted'] -and $Journal.registration_attempted
+    if ($restoreRegistration -and (-not $Cli -or -not $PluginId)) {
+        throw '回復外掛註冊需要已確認的 Codex 命令列工具。 / Plugin registration rollback needs a verified CLI.'
+    }
+    if ($PayloadRoot) {
+        $null = Stop-RuntimeForUpgrade -RuntimePath $RuntimePath -RunningBeforeStop $RuntimeWasRunning
+        . (Join-Path $PayloadRoot 'scripts\environment.ps1')
+        Disable-CodexAutoRetryLegacyRouting -DataDir $RuntimePath
+        $null = Stop-CodexAutoRetrySharedServerIfUnused -DataDir $RuntimePath
+    }
+    if ($runtimeSnapshot) {
+        Restore-UpgradeRuntime -RuntimePath $RuntimePath -TransactionRoot $transactionRoot -Record $runtimeSnapshot
     }
 
     if (Test-Path -LiteralPath $PluginTarget -PathType Container) {
-        Assert-ExistingPluginIsOurs -Path $PluginTarget
         Remove-Item -LiteralPath $PluginTarget -Recurse -Force
     }
     if ($pluginExisted) {
@@ -357,8 +418,7 @@ function Restore-IncompleteUpgrade {
     else {
         Remove-Item -LiteralPath $MarketplacePath -Force -ErrorAction SilentlyContinue
     }
-    if ($Journal.PSObject.Properties['registration_attempted'] -and $Journal.registration_attempted) {
-        if (-not $Cli -or -not $PluginId) { throw '回復外掛註冊需要已確認的 Codex 命令列工具。 / Plugin registration rollback needs a verified CLI.' }
+    if ($restoreRegistration) {
         $action = if ($pluginExisted) { 'add' } else { 'remove' }
         $restored = Invoke-CodexCli -Path $Cli -Arguments @('plugin', $action, $PluginId, '--json')
         if ($restored.ExitCode -ne 0) {
@@ -378,6 +438,18 @@ function Restore-IncompleteUpgrade {
     Write-JsonAtomic -Path $JournalPath -Value $Journal
     Remove-Item -LiteralPath $JournalPath -Force
     Remove-Item -LiteralPath $transactionRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Repair-InterruptedUpgrade {
+    param($Journal, [string]$PluginTarget, [string]$MarketplacePath, [string]$ProfileRoot,
+        [string]$JournalPath, [string]$RuntimePath, [string]$Cli, [string]$PluginId, [string]$PayloadRoot)
+    $watchdogWasRunning = $false
+    try {
+        Restore-IncompleteUpgrade @PSBoundParameters -RuntimeWasRunning ([ref]$watchdogWasRunning)
+    } catch {
+        if ($watchdogWasRunning) { Restart-UpgradeWatchdog -RuntimePath $RuntimePath }
+        throw
+    }
 }
 
 function Get-VerifiedPluginList {
@@ -529,6 +601,7 @@ elseif (-not [string]::IsNullOrWhiteSpace($CodexCliPath)) {
 $pluginParent = Resolve-SafeChildPath -BasePath $profileRootPath -ChildPath 'plugins'
 $pluginTarget = Resolve-SafeChildPath -BasePath $pluginParent -ChildPath 'codex-auto-retry'
 $marketplacePath = Resolve-SafeChildPath -BasePath $profileRootPath -ChildPath '.agents\plugins\marketplace.json'
+$marketplacePath = Resolve-UpgradeMarketplacePath -Path $marketplacePath -ProfileRoot $profileRootPath
 $runtimePath = Resolve-SafeChildPath -BasePath $localAppDataPath -ChildPath 'CodexAutoRetry'
 $marketplace = Ensure-MarketplaceEntry -Document (Read-OrCreateMarketplace -Path $marketplacePath)
 $marketplaceName = Get-MarketplaceName -Document $marketplace
@@ -560,6 +633,8 @@ if ($WaitForCodexExit -and -not (Wait-CodexInstallerExit)) {
     exit 2
 }
 
+Assert-UpgradePlainPath (Join-Path $runtimePath '.upgrade.lock')
+Assert-UpgradePlainPath $upgradeJournalPath
 New-Item -ItemType Directory -Force -Path $runtimePath | Out-Null
 $upgradeLock = $null
 try {
@@ -583,17 +658,13 @@ try {
             throw '有中斷的升級等待回復，請完全關閉 Codex 後再執行修復。 / An interrupted upgrade is waiting for recovery. Close Codex completely before running the repair again.'
         }
         if ($phase -in @('committed', 'rolled_back')) {
-            Assert-UpgradePlainPath ([string]$unfinished.transaction_root)
+            Assert-UpgradePlainTree ([string]$unfinished.transaction_root)
             Remove-Item -LiteralPath ([string]$unfinished.transaction_root) -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $upgradeJournalPath -Force -ErrorAction SilentlyContinue
         }
         else {
             Write-Step "正在回復中斷的升級 $([string]$unfinished.transaction_id)… / Recovering interrupted upgrade transaction $([string]$unfinished.transaction_id)..."
-            [void](Stop-RuntimeForUpgrade -RuntimePath $runtimePath)
-            . (Join-Path $payloadRoot 'scripts\environment.ps1')
-            Disable-CodexAutoRetryLegacyRouting -DataDir $runtimePath
-            $null = Stop-CodexAutoRetrySharedServerIfUnused -DataDir $runtimePath
-            Restore-IncompleteUpgrade -Journal $unfinished -PluginTarget $pluginTarget -MarketplacePath $marketplacePath -JournalPath $upgradeJournalPath -RuntimePath $runtimePath -Cli $cli -PluginId $pluginId
+            Repair-InterruptedUpgrade -Journal $unfinished -PluginTarget $pluginTarget -MarketplacePath $marketplacePath -ProfileRoot $profileRootPath -JournalPath $upgradeJournalPath -RuntimePath $runtimePath -Cli $cli -PluginId $pluginId -PayloadRoot $payloadRoot
         }
     }
 
@@ -637,12 +708,15 @@ $marketplaceExisted = Test-Path -LiteralPath $marketplacePath -PathType Leaf
 $success = $false
 $journalCleared = $false
 $journal = $null
+$watchdogWasRunning = $false
 
 $oldUserProfile = $env:USERPROFILE
 $oldHome = $env:HOME
 $oldLocalAppData = $env:LOCALAPPDATA
 try {
     New-Item -ItemType Directory -Force -Path $transactionRoot | Out-Null
+    Assert-UpgradePlainTree $pluginTarget
+    $marketplacePath = Resolve-UpgradeMarketplacePath -Path $marketplacePath -ProfileRoot $profileRootPath
     Assert-ExistingPluginIsOurs -Path $pluginTarget
     if ($pluginExisted) {
         Copy-DirectoryContents -Source $pluginTarget -Destination $pluginBackup
@@ -660,6 +734,7 @@ try {
 	    transaction_root = $transactionRoot
 	    plugin_existed = $pluginExisted
 	    marketplace_existed = $marketplaceExisted
+        marketplace_path = $marketplacePath
 	    runtime_snapshot = -not $SkipRuntimeInstall
 	    registration_attempted = $false
 	    created_at = [DateTime]::UtcNow.ToString('o')
@@ -668,7 +743,7 @@ try {
 
     Write-Step '正在安裝外掛檔案… / Installing plugin files...'
     if ($pluginExisted -or -not $SkipRuntimeInstall) {
-        $null = Stop-RuntimeForUpgrade -RuntimePath $runtimePath
+        $null = Stop-RuntimeForUpgrade -RuntimePath $runtimePath -RunningBeforeStop ([ref]$watchdogWasRunning)
     }
 	$journal.phase = 'runtime_stopped'
 	Write-JsonAtomic -Path $upgradeJournalPath -Value $journal
@@ -757,22 +832,22 @@ try {
 }
 catch {
     $failure = $_
+    $rollbackWatchdogWasRunning = $false
     Write-Step '安裝失敗，正在還原先前的安裝… / Installation failed; restoring the previous installation...'
     try {
         if ($journal -and (Test-Path -LiteralPath $upgradeJournalPath)) {
             if (Test-CodexDesktopRunning) { throw '請先關閉 Codex 再完成回復。 / Close Codex before completing rollback.' }
-            $null = Stop-RuntimeForUpgrade -RuntimePath $runtimePath
-            # Never invoke an old installer's shared-mode publisher on rollback.
-            . (Join-Path $payloadRoot 'scripts\environment.ps1')
-            Disable-CodexAutoRetryLegacyRouting -DataDir $runtimePath
-            $null = Stop-CodexAutoRetrySharedServerIfUnused -DataDir $runtimePath
-            Restore-IncompleteUpgrade -Journal $journal -PluginTarget $pluginTarget -MarketplacePath $marketplacePath -JournalPath $upgradeJournalPath -RuntimePath $runtimePath -Cli $cli -PluginId $pluginId
+            Restore-IncompleteUpgrade -Journal $journal -PluginTarget $pluginTarget -MarketplacePath $marketplacePath -ProfileRoot $profileRootPath -JournalPath $upgradeJournalPath -RuntimePath $runtimePath -Cli $cli -PluginId $pluginId -PayloadRoot $payloadRoot -RuntimeWasRunning ([ref]$rollbackWatchdogWasRunning)
             $journalCleared = $true
             Write-Step '已還原先前的檔案。自動重試已停止，設定與任務狀態都保留。 / Previous files restored. Automatic retry is stopped; settings and task state were preserved.'
         }
     }
     catch {
+        if (($watchdogWasRunning -or $rollbackWatchdogWasRunning) -and -not (Test-CodexDesktopRunning)) {
+            Restart-UpgradeWatchdog -RuntimePath $runtimePath
+        }
         Write-Warning '自動回復沒有完成，已保留備份與升級紀錄；請關閉 Codex 後重新執行安裝程式，既有的重試資料沒有刪除。 / Automatic rollback was incomplete. Backup and upgrade journal were retained; close Codex and rerun this installer. Existing retry data was not deleted.'
+        Write-Warning $_.Exception.Message
     }
     throw $failure
 }
