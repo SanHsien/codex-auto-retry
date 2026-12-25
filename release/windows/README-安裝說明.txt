@@ -1,4 +1,4 @@
-Codex Auto Retry 1.4.4 - Windows x64 安裝說明 / Installation Guide
+Codex Auto Retry 1.4.5 - Windows x64 安裝說明 / Installation Guide
 ==================================================================
 
 （English version follows the Chinese section.）
@@ -30,8 +30,12 @@ Codex Auto Retry 1.4.4 - Windows x64 安裝說明 / Installation Guide
 6. 驗證是否安裝成功：
    開啟 Codex App 新建一個任務，傳送提示詞：「開啟 Codex Auto Retry 管理面板」。若能正常彈出內嵌管理面板並顯示心跳健康，即代表就緒！
 
-版本特性說明（1.4.4）
+版本特性說明（1.4.5）
 --------------------
+1.4.5 修正：
+- 一個對話的紀錄分成多個檔案時，不再每次掃描都重讀，CPU 與磁碟讀取恢復正常。
+- 執行期間日誌也會輪替，不再無限長大。
+
 1.4.4 修正：
 - 從 PowerShell 7 執行安裝時，背景服務安裝不再因模組路徑而失敗；失敗時會顯示子程序的錯誤輸出。
 - 安裝失敗後的自動還原接受使用者資料夾的 .agents 接合點，還原失敗也會把背景服務重新啟動。

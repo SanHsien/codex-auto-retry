@@ -10,6 +10,8 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+## [1.4.5] - 2026-12-25
+
 ### Fixed
 
 - A thread whose history spans several rollout files no longer makes the service reread those files on every scan. The files took each other's read position, which on one machine meant about 115 MB/s of reads, more than one CPU core, and old failures being replayed.
