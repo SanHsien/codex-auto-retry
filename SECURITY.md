@@ -1,5 +1,7 @@
 # Security Policy
 
+> This project is unmaintained as of 2026-12-26 and the repository is archived. Security reports are no longer handled and no fixes will be released. Uninstall it if you are concerned about a vulnerability.
+
 Codex Auto Retry runs locally and observes Codex lifecycle metadata. It can
 start a plugin-owned loopback recovery backend when the user explicitly enables
 that mode, so process ownership, endpoint routing, credential handling, and

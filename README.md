@@ -8,6 +8,14 @@
 
 [English](README.en.md) | 繁體中文
 
+> [!WARNING]
+> **本專案自 2026-12-26 起停止維護，repo 已封存（唯讀）。** 不會再修正問題、更新相依套件或跟進 Codex 改版，也不建議新安裝。
+>
+> - **停止原因**：維護者已不再使用。2026-10-04 到 2026-12-25 在維護者的電腦上，約 1,350 次接續嘗試只有 11 次確認成功，多數失敗是因為接不上原本的對話。上游 `sybxxx/codex-auto-retry` 也已封存。
+> - **替代做法**：短暫斷線時 Codex 會自己重連。對話停下後直接輸入「繼續」；長工作可用 Codex 內建的 `/goal`。
+> - **還在使用的人**：至少更新到 [v1.4.5](https://github.com/SanHsien/codex-auto-retry/releases/tag/v1.4.5)。較舊的版本可能持續重讀對話紀錄，佔用約一個 CPU 核心。
+> - **解除安裝**：執行 `Codex-Auto-Retry-1.4.5-windows-x64.exe -uninstall`，或壓縮檔內的 `解除安裝.cmd`。設定與紀錄會留在 `%LOCALAPPDATA%\CodexAutoRetry`，不需要時可自行刪除。舊版建立的桌面捷徑「安全開啟 Codex」若還在，請手動刪除。
+
 > 本專案為 [`sybxxx/codex-auto-retry`](https://github.com/sybxxx/codex-auto-retry) 的繁體中文維護 fork，遵循 MIT 授權條款。
 > 維護差異記錄於 [`FORK.md`](FORK.md) 與 [`docs/DECISIONS.md`](docs/DECISIONS.md)；上游審查清冊位於 [`docs/UPSTREAM.md`](docs/UPSTREAM.md)。
 

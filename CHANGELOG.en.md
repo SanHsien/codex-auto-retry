@@ -10,6 +10,10 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Changed
+
+- Unmaintained and archived as of 2026-12-26. See the README for the reason and alternatives.
+
 ## [1.4.5] - 2026-12-25
 
 ### Fixed

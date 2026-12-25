@@ -8,6 +8,14 @@
 
 English | [繁體中文](README.md)
 
+> [!WARNING]
+> **This project is unmaintained as of 2026-12-26 and the repository is archived (read-only).** It gets no more fixes, dependency updates or changes for new Codex versions. New installations are not recommended.
+>
+> - **Why**: the maintainer no longer uses it. On the maintainer's machine, from 2026-10-04 to 2026-12-25, only 11 of about 1,350 resume attempts were confirmed as recovered; most failed because the original task could not be reached. The upstream repository, `sybxxx/codex-auto-retry`, is archived too.
+> - **What to do instead**: Codex reconnects by itself after a short network drop. When a task has stopped, type "continue". For long work, use the built-in `/goal`.
+> - **If you still use it**: update to at least [v1.4.5](https://github.com/SanHsien/codex-auto-retry/releases/tag/v1.4.5). Older versions can keep rereading session files and use about one full CPU core.
+> - **To uninstall**: run `Codex-Auto-Retry-1.4.5-windows-x64.exe -uninstall`, or `解除安裝.cmd` from the zip package. Settings and logs stay in `%LOCALAPPDATA%\CodexAutoRetry`; delete them if you do not need them. If the desktop shortcut "安全開啟 Codex" from an older version is still there, delete it by hand.
+
 > This repository is a Windows-first maintenance fork of [`sybxxx/codex-auto-retry`](https://github.com/sybxxx/codex-auto-retry) under the MIT License.
 > Maintenance differences are recorded in [`FORK.md`](FORK.md) and [`docs/DECISIONS.md`](docs/DECISIONS.md). Upstream audit ledger is in [`docs/UPSTREAM.md`](docs/UPSTREAM.md).
 
