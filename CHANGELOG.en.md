@@ -10,6 +10,11 @@ English | [繁體中文](CHANGELOG.md)
 
 ## [Unreleased]
 
+### Fixed
+
+- A thread whose history spans several rollout files no longer makes the service reread those files on every scan. The files took each other's read position, which on one machine meant about 115 MB/s of reads, more than one CPU core, and old failures being replayed.
+- `daemon.log` now rotates while the service runs. It used to rotate only at startup and could grow without limit.
+
 ## [1.4.4] - 2026-12-12
 
 ## [1.4.3] - 2026-12-12

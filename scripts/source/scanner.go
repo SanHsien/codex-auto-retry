@@ -115,6 +115,13 @@ func migrateFileCursor(files map[string]FileCursor, path, threadID string, root 
 			!filePathBelongsToRoot(oldPath, root) || oldPath == newPath {
 			continue
 		}
+		// One thread can span several rollout files. A different filename is
+		// another segment with its own cursor, not a moved file. Taking its
+		// cursor made the segments steal from each other on every scan, which
+		// reread them in full and replayed old failures.
+		if !strings.EqualFold(filepath.Base(oldPath), filepath.Base(path)) {
+			continue
+		}
 		// A rollout keeps its filename when Codex archives it. Transfer the
 		// byte cursor to the new directory and retire the path key so the same
 		// event is not consumed twice.

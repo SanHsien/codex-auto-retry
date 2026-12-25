@@ -141,3 +141,41 @@ func TestScanSessionsFindsArchivedSessionsAndMovesCursorByThreadID(t *testing.T)
 		t.Fatalf("archived cursor was not advanced: found=%v cursor=%+v", found, cursor)
 	}
 }
+
+func TestScanSessionsKeepsOneCursorPerRolloutSegment(t *testing.T) {
+	home := t.TempDir()
+	archived := filepath.Join(home, "archived_sessions")
+	if err := os.MkdirAll(archived, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	threadID := "019fa7fc-5f97-7453-94a7-4ec248951038"
+	first := filepath.Join(archived, "rollout-2026-08-29T00-00-00-"+threadID+".jsonl")
+	second := filepath.Join(archived, "rollout-2026-08-30T00-00-00-"+threadID+"_019fad00-5a0e-75b2-9d46-1d9bb2e7d706.jsonl")
+	for path, count := range map[string]int{first: 3, second: 1} {
+		line := `{"timestamp":"2026-08-29T00:00:00Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1","reason":"provider"}}` + "\n"
+		if err := os.WriteFile(path, []byte(strings.Repeat(line, count)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := sessionRoot{Sessions: filepath.Join(home, "sessions"), ArchivedSessions: archived, CodexHome: home}
+	now := time.Date(2026, 8, 30, 1, 0, 0, 0, time.UTC)
+	state := newRuntimeState()
+	state.Initialized = true
+	if _, err := scanSessions([]sessionRoot{root}, &state, now, false); err != nil {
+		t.Fatal(err)
+	}
+	for scan := 1; scan <= 3; scan++ {
+		events, err := scanSessions([]sessionRoot{root}, &state, now.Add(time.Duration(scan)*time.Second), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("scan %d replayed %d events from unchanged segments", scan, len(events))
+		}
+	}
+	for _, path := range []string{first, second} {
+		if _, found := state.Files[strings.ToLower(filepath.Clean(path))]; !found {
+			t.Fatalf("segment lost its cursor: %s", path)
+		}
+	}
+}

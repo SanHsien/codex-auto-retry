@@ -60,3 +60,32 @@ func TestLoggerKeepsEachRecordOnOneLine(t *testing.T) {
 		t.Fatalf("control characters were not escaped: %q", lines[0])
 	}
 }
+
+func TestLoggerRotatesWhileRunning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.log")
+	logger, err := newSafeLogger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	record := strings.Repeat("x", maxLogBytes/4)
+	for index := 0; index < 30; index++ {
+		logger.Printf("%s", record)
+	}
+	matches, err := filepath.Glob(path + "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != maxLogFiles {
+		t.Fatalf("expected %d log files, got %v", maxLogFiles, matches)
+	}
+	for _, match := range matches {
+		info, err := os.Stat(match)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() > maxLogBytes+int64(len(record))+logPrefixBytes {
+			t.Fatalf("%s grew to %d bytes", match, info.Size())
+		}
+	}
+}

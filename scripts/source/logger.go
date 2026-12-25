@@ -14,6 +14,8 @@ import (
 const (
 	maxLogBytes = 5 * 1024 * 1024
 	maxLogFiles = 4 // active log plus three bounded backups
+	// "2006/01/02 15:04:05 " plus the trailing newline
+	logPrefixBytes = 21
 )
 
 type safeLogger struct {
@@ -21,6 +23,7 @@ type safeLogger struct {
 	file   *os.File
 	logger *log.Logger
 	path   string
+	size   int64
 }
 
 func newSafeLogger(path string) (*safeLogger, error) {
@@ -37,11 +40,35 @@ func newSafeLogger(path string) (*safeLogger, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &safeLogger{
-		file:   file,
-		logger: log.New(io.Writer(file), "", log.Ldate|log.Ltime|log.LUTC),
-		path:   path,
-	}, nil
+	result := &safeLogger{path: path}
+	result.useFile(file)
+	return result, nil
+}
+
+func (l *safeLogger) useFile(file *os.File) {
+	l.file = file
+	l.logger = log.New(io.Writer(file), "", log.Ldate|log.Ltime|log.LUTC)
+	l.size = 0
+	if info, err := file.Stat(); err == nil {
+		l.size = info.Size()
+	}
+}
+
+// rotateLocked applies the size limit while the service runs. The daemon can
+// stay up for weeks, so rotating only at startup left the log unbounded.
+func (l *safeLogger) rotateLocked() {
+	if err := l.file.Close(); err != nil {
+		return
+	}
+	rotateLogFiles(l.path)
+	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		// Keep the service running without a log rather than stopping it.
+		l.logger = log.New(io.Discard, "", 0)
+		l.size = 0
+		return
+	}
+	l.useFile(file)
 }
 
 func rotateLogFiles(path string) {
@@ -70,7 +97,11 @@ func (l *safeLogger) Printf(format string, args ...any) {
 	message := fmt.Sprintf(format, args...)
 	message = strings.ReplaceAll(message, "\r", "\\r")
 	message = strings.ReplaceAll(message, "\n", "\\n")
+	if l.size > maxLogBytes {
+		l.rotateLocked()
+	}
 	l.logger.Print(message)
+	l.size += int64(len(message)) + logPrefixBytes
 }
 
 func shortThreadID(id string) string {
